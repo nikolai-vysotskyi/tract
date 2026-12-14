@@ -159,7 +159,6 @@ impl<T: Datum + Copy + Zero> PaddedPlanes<T> {
     /// `input` and `output` address whole planes, and `kernel` and its `taps` values are readable.
     unsafe fn run(&mut self, input: *const T, kernel: *const T, bias: T, output: *mut T) {
         let [height, width] = self.input_hw;
-        self.padded.fill(T::zero());
         for y in 0..height {
             let row = unsafe { std::slice::from_raw_parts(input.add(y * width), width) };
             let at = (y + self.pad_before[0]) * self.padded_width + self.pad_before[1];
