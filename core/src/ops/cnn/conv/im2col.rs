@@ -391,11 +391,7 @@ impl Patcher {
                         writer.write_slice(row);
                     } else {
                         // Hoist multiplication out of inner loop.
-                        let mut iptr_x = iptr;
-                        for _ in 0..output_x {
-                            writer.write(*iptr_x);
-                            iptr_x = iptr_x.offset(x_stride);
-                        }
+                        writer.write_strided(iptr, x_stride, output_x);
                     }
                 }
             }
@@ -549,8 +545,14 @@ impl Patcher {
                 writer.write_slice(row);
             }
         } else {
-            for x in x_min..x_max {
-                writer.write(unsafe { *iptr.offset(x * x_stride_ptr) });
+            if x_max > x_min {
+                unsafe {
+                    writer.write_strided(
+                        iptr.offset(x_min * x_stride_ptr),
+                        x_stride_ptr,
+                        (x_max - x_min) as usize,
+                    );
+                }
             }
         }
     }
@@ -588,11 +590,7 @@ impl Patcher {
                             writer.write_slice(row);
                         } else {
                             // Hoist x multiplication out of inner loop.
-                            let mut iptr_x = iptr_y;
-                            for _ in 0..output_x {
-                                writer.write(*iptr_x);
-                                iptr_x = iptr_x.offset(x_stride_ptr);
-                            }
+                            writer.write_strided(iptr_y, x_stride_ptr, output_x);
                         }
                         iptr_y = iptr_y.offset(y_stride_ptr);
                     }
