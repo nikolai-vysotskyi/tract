@@ -261,23 +261,47 @@ impl OptMaxPool {
         Ok(Some(values))
     }
 
-    /// [`Self::try_row_spans`] over [`f16_to_key`] keys.
+    /// [`Self::try_row_spans`] over [`f16_to_key`] keys, converted one image at a time through
+    /// scratch rows so only the output is a whole-tensor allocation.
     fn try_row_spans_f16(
         &self,
         input: &Tensor,
         geo: &ConcretePoolGeometry,
     ) -> TractResult<Option<Tensor>> {
+        let Some(spans) = RowSpans::new(self, geo) else { return Ok(None) };
+        let init = f16_to_key(f16::MIN);
+        let mut output = Tensor::zero_dt(input.datum_type(), &geo.output_shape.shape)?;
+        let mut output_plain = output.try_as_plain_ram_mut()?;
+        let output_slice = output_plain.as_slice_mut::<f16>()?;
         let input_plain = input.try_as_plain_ram()?;
-        let keys: Vec<i16> =
-            input_plain.as_slice::<f16>()?.iter().map(|x| f16_to_key(*x)).collect();
-        let keys = Tensor::from_shape(input.shape(), &keys)?;
-        let Some(keys) = self.try_row_spans::<i16>(&keys, geo, f16_to_key(f16::MIN))? else {
-            return Ok(None);
-        };
-        let keys_plain = keys.try_as_plain_ram()?;
-        let values: Vec<f16> =
-            keys_plain.as_slice::<i16>()?.iter().map(|k| key_to_f16(*k)).collect();
-        Ok(Some(Tensor::from_shape(keys.shape(), &values)?))
+        let input_slice = input_plain.as_slice::<f16>()?;
+        let work = output_slice.len() * spans.taps;
+        tract_linalg::multithread::par_chunks_mut(
+            output_slice,
+            spans.out_image_len,
+            work,
+            |first, out_images| {
+                let images =
+                    input_slice[first * spans.in_image_len..].chunks_exact(spans.in_image_len);
+                let mut keys = vec![0i16; spans.in_image_len];
+                let mut out_keys = vec![init; spans.out_image_len];
+                let mut rows = spans.rows_scratch(init);
+                for (image, out_image) in
+                    images.zip(out_images.chunks_exact_mut(spans.out_image_len))
+                {
+                    for (key, x) in keys.iter_mut().zip(image) {
+                        *key = f16_to_key(*x);
+                    }
+                    out_keys.fill(init);
+                    spans.pool_image(&keys, &mut out_keys, &mut rows, init);
+                    for (y, key) in out_image.iter_mut().zip(&out_keys) {
+                        *y = key_to_f16(*key);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Some(output))
     }
 
     /// Any 2D pool, walked one output row at a time over images of contiguous pixels: a
@@ -293,20 +317,69 @@ impl OptMaxPool {
         geo: &ConcretePoolGeometry,
         init: T,
     ) -> TractResult<Option<Tensor>> {
+        let Some(spans) = RowSpans::new(self, geo) else { return Ok(None) };
+        let mut output = Tensor::zero_dt(input.datum_type(), &geo.output_shape.shape)?;
+        let mut output_plain = output.try_as_plain_ram_mut()?;
+        let output_slice = output_plain.as_slice_mut::<T>()?;
+        output_slice.fill(init);
+        let input_plain = input.try_as_plain_ram()?;
+        let input_slice = input_plain.as_slice::<T>()?;
+        let work = output_slice.len() * spans.taps;
+        tract_linalg::multithread::par_chunks_mut(
+            output_slice,
+            spans.out_image_len,
+            work,
+            |first, out_images| {
+                let images =
+                    input_slice[first * spans.in_image_len..].chunks_exact(spans.in_image_len);
+                let mut rows = spans.rows_scratch(init);
+                for (image, out_image) in
+                    images.zip(out_images.chunks_exact_mut(spans.out_image_len))
+                {
+                    spans.pool_image(image, out_image, &mut rows, init);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Some(output))
+    }
+}
+
+/// The geometry of a 2D pool over images of contiguous pixels, shared by every image.
+struct RowSpans {
+    h: usize,
+    px: usize,
+    oh: usize,
+    kh: usize,
+    sh: usize,
+    sw: usize,
+    dh: usize,
+    pt: isize,
+    taps: usize,
+    column_spans: TVec<(usize, usize, usize)>,
+    in_image_len: usize,
+    out_image_len: usize,
+    irow_len: usize,
+    orow_len: usize,
+    folded_rows: bool,
+}
+
+impl RowSpans {
+    fn new(pool: &OptMaxPool, geo: &ConcretePoolGeometry) -> Option<RowSpans> {
         let patch = &geo.patch;
         let ish = &geo.input_shape;
         if patch.rank() != 2 {
-            return Ok(None);
+            return None;
         }
         let (h, w, c) = (ish.hw_dims()[0], ish.hw_dims()[1], *ish.c());
-        let px = if self.pool_spec.data_format.c_is_last() { c } else { 1 };
+        let px = if pool.pool_spec.data_format.c_is_last() { c } else { 1 };
         let contiguous = if px == 1 {
             *ish.w_stride() == 1 && *ish.h_stride() == w && *ish.c_stride() == h * w
         } else {
             *ish.c_stride() == 1 && *ish.w_stride() == c && *ish.h_stride() == w * c
         };
         if !contiguous {
-            return Ok(None);
+            return None;
         }
         let (oh, ow) = (patch.output_shape[0], patch.output_shape[1]);
         let spec = &patch.spec;
@@ -314,13 +387,7 @@ impl OptMaxPool {
         let (sh, sw) = (spec.strides[0], spec.strides[1]);
         let (dh, dw) = (spec.dilations[0], spec.dilations[1]);
         let (pt, pl) = (patch.pad_before[0] as isize, patch.pad_before[1] as isize);
-        let mut output = Tensor::zero_dt(input.datum_type(), &geo.output_shape.shape)?;
-        let mut output_plain = output.try_as_plain_ram_mut()?;
-        let output_slice = output_plain.as_slice_mut::<T>()?;
-        output_slice.fill(init);
-        let input_plain = input.try_as_plain_ram()?;
-        let input_slice = input_plain.as_slice::<T>()?;
-        let column_spans: TVec<(usize, usize, usize)> = (0..kw)
+        let column_spans = (0..kw)
             .filter_map(|kx| {
                 let offset = (kx * dw) as isize - pl;
                 let last = w as isize - 1 - offset;
@@ -332,72 +399,85 @@ impl OptMaxPool {
                 (lo < hi).then(|| (lo, hi, ((lo * sw) as isize + offset) as usize))
             })
             .collect();
-        let (in_image_len, out_image_len) = (h * w * px, oh * ow * px);
-        // Folds the kernel row of input row `irow` into an output-wide row.
-        let fold_row = |row: &mut [T], irow: &[T]| {
-            for &(lo, hi, start) in &column_spans {
-                let (row, taps) = (&mut row[lo * px..hi * px], &irow[start * px..]);
-                if sw == 1 {
-                    fold_max(row, taps.iter());
-                } else if px == 1 {
-                    fold_max(row, taps.iter().step_by(sw));
-                } else {
-                    for (pixel, taps) in row.chunks_exact_mut(px).zip(taps.chunks(sw * px)) {
-                        fold_max(pixel, taps.iter());
-                    }
+        Some(RowSpans {
+            h,
+            px,
+            oh,
+            kh,
+            sh,
+            sw,
+            dh,
+            pt,
+            taps: kh * kw,
+            column_spans,
+            in_image_len: h * w * px,
+            out_image_len: oh * ow * px,
+            irow_len: w * px,
+            orow_len: ow * px,
+            folded_rows: sh * kw + kh < kh * kw,
+        })
+    }
+
+    fn rows_scratch<T: Copy>(&self, init: T) -> Vec<T> {
+        vec![init; if self.folded_rows { self.h * self.orow_len } else { 0 }]
+    }
+
+    /// Folds the kernel row of input row `irow` into an output-wide row.
+    fn fold_row<T: Copy + PartialOrd>(&self, row: &mut [T], irow: &[T]) {
+        let px = self.px;
+        for &(lo, hi, start) in &self.column_spans {
+            let (row, taps) = (&mut row[lo * px..hi * px], &irow[start * px..]);
+            if self.sw == 1 {
+                fold_max(row, taps.iter());
+            } else if px == 1 {
+                fold_max(row, taps.iter().step_by(self.sw));
+            } else {
+                for (pixel, taps) in row.chunks_exact_mut(px).zip(taps.chunks(self.sw * px)) {
+                    fold_max(pixel, taps.iter());
                 }
             }
-        };
-        let (irow_len, orow_len) = (w * px, ow * px);
-        let folded_rows = sh * kw + kh < kh * kw;
-        let work = output_slice.len() * kh * kw;
-        tract_linalg::multithread::par_chunks_mut(
-            output_slice,
-            out_image_len,
-            work,
-            |first, out_images| {
-                let images = input_slice[first * in_image_len..].chunks_exact(in_image_len);
-                let mut rows = vec![init; if folded_rows { h * orow_len } else { 0 }];
-                for (image, out_image) in images.zip(out_images.chunks_exact_mut(out_image_len)) {
-                    if folded_rows {
-                        rows.fill(init);
-                        for (row, irow) in
-                            rows.chunks_exact_mut(orow_len).zip(image.chunks_exact(irow_len))
-                        {
-                            fold_row(row, irow);
-                        }
-                    }
-                    for ky in 0..kh {
-                        let offset = (ky * dh) as isize - pt;
-                        if folded_rows && sh == 1 {
-                            let lo = (-offset).max(0) as usize;
-                            let hi = (h as isize - offset).clamp(0, oh as isize) as usize;
-                            if lo < hi {
-                                let from = (lo as isize + offset) as usize * orow_len;
-                                fold_max(
-                                    &mut out_image[lo * orow_len..hi * orow_len],
-                                    rows[from..].iter(),
-                                );
-                            }
-                            continue;
-                        }
-                        for (oy, row) in out_image.chunks_exact_mut(orow_len).enumerate() {
-                            let iy = (oy * sh) as isize + offset;
-                            if iy < 0 || iy >= h as isize {
-                                continue;
-                            }
-                            if folded_rows {
-                                fold_max(row, rows[iy as usize * orow_len..][..orow_len].iter());
-                            } else {
-                                fold_row(row, &image[iy as usize * irow_len..][..irow_len]);
-                            }
-                        }
-                    }
+        }
+    }
+
+    /// Pools one image into `out_image`, which holds `init` on entry.
+    fn pool_image<T: Copy + PartialOrd>(
+        &self,
+        image: &[T],
+        out_image: &mut [T],
+        rows: &mut [T],
+        init: T,
+    ) {
+        let (irow_len, orow_len, sh, h, oh) =
+            (self.irow_len, self.orow_len, self.sh, self.h, self.oh);
+        if self.folded_rows {
+            rows.fill(init);
+            for (row, irow) in rows.chunks_exact_mut(orow_len).zip(image.chunks_exact(irow_len)) {
+                self.fold_row(row, irow);
+            }
+        }
+        for ky in 0..self.kh {
+            let offset = (ky * self.dh) as isize - self.pt;
+            if self.folded_rows && sh == 1 {
+                let lo = (-offset).max(0) as usize;
+                let hi = (h as isize - offset).clamp(0, oh as isize) as usize;
+                if lo < hi {
+                    let from = (lo as isize + offset) as usize * orow_len;
+                    fold_max(&mut out_image[lo * orow_len..hi * orow_len], rows[from..].iter());
                 }
-                Ok(())
-            },
-        )?;
-        Ok(Some(output))
+                continue;
+            }
+            for (oy, row) in out_image.chunks_exact_mut(orow_len).enumerate() {
+                let iy = (oy * sh) as isize + offset;
+                if iy < 0 || iy >= h as isize {
+                    continue;
+                }
+                if self.folded_rows {
+                    fold_max(row, rows[iy as usize * orow_len..][..orow_len].iter());
+                } else {
+                    self.fold_row(row, &image[iy as usize * irow_len..][..irow_len]);
+                }
+            }
+        }
     }
 }
 
