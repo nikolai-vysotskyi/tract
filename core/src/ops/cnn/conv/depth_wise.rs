@@ -10,6 +10,13 @@ use num_traits::Zero;
 /// is 121. The taps live in stack arrays of this size, two per call.
 const MAX_VECTORISED_TAPS: usize = 128;
 
+crate::declare_knob!(
+    global TRACT_DEPTHWISE_CHANNEL_BLOCK_BYTES,
+    usize,
+    64,
+    "Bytes of channels a channel-last depthwise convolution sweeps over the whole image before moving to the next block, so a block's taps and input rows stay in L1; 0 sweeps all channels per output position."
+);
+
 /// Depthwise convolution: one kernel per channel, as many output channels as input ones. The
 /// geometry is resolved against the input shape at eval when it is symbolic.
 #[derive(Debug, Clone, new, Hash, PartialEq, Eq)]
@@ -259,6 +266,10 @@ macro_rules! impl_eval {
                     let block = (64 / T::datum_type().size_of()).max(16);
                     let (i_base, k_base, b_base, o_base) =
                         (iptr as usize, kptr as usize, bias as usize, optr as usize);
+                    let step = match TRACT_DEPTHWISE_CHANNEL_BLOCK_BYTES.get() {
+                        0 => usize::MAX,
+                        bytes => (bytes / T::datum_type().size_of()).max(block),
+                    };
                     let work = dw.threading_work(output.len());
                     tract_linalg::multithread::par_chunks_mut(
                         &mut vec![(); channels.div_ceil(block)],
@@ -267,23 +278,25 @@ macro_rules! impl_eval {
                         |first, blocks| {
                             let c0 = first * block;
                             let c1 = channels.min((first + blocks.len()) * block);
-                            unsafe {
-                                [<eval_c_inner_ $suffix>](
-                                    dw,
-                                    n,
-                                    n_stride_i,
-                                    n_stride_o,
-                                    k_stride_i,
-                                    i_base as *const T,
-                                    k_base as *const T,
-                                    b_base as *const T,
-                                    o_base as *mut T,
-                                    add,
-                                    mul,
-                                    c0,
-                                    c1,
-                                )
-                            };
+                            for from in (c0..c1).step_by(step) {
+                                unsafe {
+                                    [<eval_c_inner_ $suffix>](
+                                        dw,
+                                        n,
+                                        n_stride_i,
+                                        n_stride_o,
+                                        k_stride_i,
+                                        i_base as *const T,
+                                        k_base as *const T,
+                                        b_base as *const T,
+                                        o_base as *mut T,
+                                        add,
+                                        mul,
+                                        from,
+                                        c1.min(from.saturating_add(step)),
+                                    )
+                                };
+                            }
                             Ok(())
                         },
                     )?;
@@ -1287,6 +1300,8 @@ mod tests {
         run_dw(DataFormat::NCHW, 8, 24, 24, 5, 5, PaddingSpec::Valid, (1, 1));
         run_dw(DataFormat::NCHW, 8, 12, 20, 5, 1, PaddingSpec::Valid, (1, 1));
         run_dw(DataFormat::NCHW, 8, 12, 20, 3, 5, PaddingSpec::Valid, (1, 1));
+        run_dw(DataFormat::NCHW, 5, 13, 17, 3, 3, PaddingSpec::SameUpper, (2, 1));
+        run_dw(DataFormat::NCHW, 3, 14, 19, 5, 5, PaddingSpec::SameLower, (1, 2));
         // 49, 81 and 121 taps take the vectorised kernel; 169 is past the limit and stays scalar.
         run_dw(DataFormat::NCHW, 8, 30, 30, 7, 7, PaddingSpec::SameUpper, (1, 1));
         run_dw(DataFormat::NCHW, 8, 30, 30, 9, 9, PaddingSpec::SameUpper, (1, 1));
@@ -1342,6 +1357,13 @@ mod tests {
         run_dw(DataFormat::NHWC, 64, 100, 8, 1, 3, PaddingSpec::SameUpper, (1, 1));
         run_dw(DataFormat::NHWC, 64, 100, 8, 1, 1, PaddingSpec::Valid, (1, 1));
         run_dw(DataFormat::NHWC, 64, 100, 96, 5, 1, PaddingSpec::SameUpper, (1, 1));
+        // More channels than one block, odd counts, strides and borders.
+        run_dw(DataFormat::NHWC, 137, 9, 11, 5, 5, PaddingSpec::SameUpper, (1, 1));
+        run_dw(DataFormat::NHWC, 83, 10, 13, 5, 5, PaddingSpec::SameUpper, (2, 2));
+        run_dw(DataFormat::NHWC, 70, 7, 9, 3, 3, PaddingSpec::Valid, (2, 1));
+        let f16 = f16::datum_type();
+        run_dw_dt(f16, DataFormat::NHWC, 137, 9, 11, 5, 5, PaddingSpec::SameUpper, (1, 1));
+        run_dw_dt(f16, DataFormat::NHWC, 83, 10, 13, 5, 5, PaddingSpec::SameUpper, (2, 2));
         // Odd channel counts and small shapes: vector tails, narrow zones.
         run_dw(DataFormat::NHWC, 17, 12, 20, 3, 3, PaddingSpec::SameUpper, (1, 1));
         run_dw(DataFormat::NHWC, 8, 1, 64, 1, 3, PaddingSpec::Valid, (1, 3));
