@@ -543,6 +543,18 @@ pub trait PackingWriter<T: Copy> {
             self.write(*t);
         }
     }
+
+    /// Write `count` values read from `src`, `stride` elements apart. Same output as
+    /// `count` calls to `write`.
+    ///
+    /// # Safety
+    /// Every `src.offset(i * stride)` for `i < count` must be readable.
+    #[inline]
+    unsafe fn write_strided(&mut self, src: *const T, stride: isize, count: usize) {
+        for i in 0..count {
+            self.write(unsafe { *src.offset(i as isize * stride) });
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -659,53 +671,60 @@ where
     }
 
     #[inline]
-    fn write_slice(&mut self, ts: &[T]) {
-        // Fast path: the slice fits entirely within the current panel. Writes
-        // are then guaranteed to be `ts.len()` consecutive memory locations
-        // followed by the same panel/lane bookkeeping the per-element path
-        // performs. This produces byte-identical output to a per-element loop.
-        //
-        // When the slice would cross a panel boundary, fall back to the
-        // per-element path so all transition logic stays in one place.
-        let n = ts.len();
-        if n == 0 {
-            return;
-        }
-        if n < self.remain {
-            // Strictly inside the current panel: bulk copy, then advance.
+    fn write_slice(&mut self, mut ts: &[T]) {
+        while !ts.is_empty() {
+            let n = ts.len().min(self.remain);
             unsafe {
                 std::ptr::copy_nonoverlapping(ts.as_ptr(), self.ptr, n);
                 self.ptr = self.ptr.add(n);
             }
             self.remain -= n;
-        } else if n == self.remain {
-            // Exactly fills the current panel: bulk copy, then run the same
-            // panel-transition bookkeeping that `write` does on its final
-            // element. The transition is performed unconditionally here
-            // (rather than calling `write` for the last element) to keep the
-            // semantics identical even when the trait is inlined separately.
+            if self.remain == 0 {
+                self.next_panel_start();
+            }
+            ts = &ts[n..];
+        }
+    }
+
+    #[inline]
+    unsafe fn write_strided(&mut self, mut src: *const T, stride: isize, mut count: usize) {
+        while count > 0 {
+            let n = count.min(self.remain);
             unsafe {
-                std::ptr::copy_nonoverlapping(ts.as_ptr(), self.ptr, n);
+                for i in 0..n {
+                    *self.ptr.add(i) = *src.offset(i as isize * stride);
+                }
+                src = src.offset(n as isize * stride);
                 self.ptr = self.ptr.add(n);
-                self.current_panel += 1;
-                if self.current_panel == self.panels {
-                    self.ptr = self.ptr.offset(self.next_lane);
-                    self.current_panel = 0;
-                } else {
-                    self.ptr = self.ptr.offset(self.next_panel);
-                }
-                if self.current_panel == self.panels - 1 {
-                    self.remain = self.last_panel_width;
-                } else {
-                    self.remain = self.panel_width;
-                }
             }
-        } else {
-            // Spans a panel boundary. Fall back to per-element writes so the
-            // panel-transition state machine handles every step.
-            for t in ts {
-                self.write(*t);
+            self.remain -= n;
+            if self.remain == 0 {
+                self.next_panel_start();
             }
+            count -= n;
+        }
+    }
+}
+
+impl<T> KOutWriter<'_, T>
+where
+    T: Copy + std::fmt::Debug,
+{
+    #[inline(always)]
+    fn next_panel_start(&mut self) {
+        unsafe {
+            self.current_panel += 1;
+            if self.current_panel == self.panels {
+                self.ptr = self.ptr.offset(self.next_lane);
+                self.current_panel = 0;
+            } else {
+                self.ptr = self.ptr.offset(self.next_panel);
+            }
+            self.remain = if self.current_panel == self.panels - 1 {
+                self.last_panel_width
+            } else {
+                self.panel_width
+            };
         }
     }
 }
@@ -1668,6 +1687,43 @@ mod test {
     use tract_data::internal::tract_ndarray::Zip;
     use tract_data::internal::*;
     use tract_ndarray::prelude::*;
+
+    #[test]
+    fn k_out_writer_slices_and_strides_match_single_writes() {
+        use super::{KOutWriter, PackingWriter};
+        let (r, k, mn) = (8usize, 5usize, 21usize);
+        let src: Vec<i16> = (0..(3 * k * mn) as i16).collect();
+        let len = k * mn.next_multiple_of(r);
+        let mut expected = vec![0i16; len];
+        let mut by_write = KOutWriter::new(expected.as_mut_ptr(), r, k * r, mn, k);
+        for kk in 0..k {
+            for i in 0..mn {
+                by_write.write(src[kk * 3 * mn + i * 3]);
+            }
+        }
+        for stride in [1usize, 3] {
+            let mut sliced = vec![0i16; len];
+            let mut strided = vec![0i16; len];
+            let mut w1 = KOutWriter::new(sliced.as_mut_ptr(), r, k * r, mn, k);
+            let mut w2 = KOutWriter::new(strided.as_mut_ptr(), r, k * r, mn, k);
+            for kk in 0..k {
+                if stride == 1 {
+                    let row: Vec<i16> = (0..mn).map(|i| src[kk * 3 * mn + i * 3]).collect();
+                    w1.write_slice(&row);
+                    w2.write_slice(&row[..5]);
+                    w2.write_slice(&row[5..]);
+                } else {
+                    unsafe {
+                        w1.write_strided(src[kk * 3 * mn..].as_ptr(), 3, mn);
+                        w2.write_strided(src[kk * 3 * mn..].as_ptr(), 3, 9);
+                        w2.write_strided(src[kk * 3 * mn + 27..].as_ptr(), 3, mn - 9);
+                    }
+                }
+            }
+            assert_eq!(sliced, expected);
+            assert_eq!(strided, expected);
+        }
+    }
 
     #[test]
     fn half_pairs_layout_and_extract() -> TractResult<()> {
