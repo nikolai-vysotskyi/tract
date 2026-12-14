@@ -865,8 +865,8 @@ impl Conv {
         name: &str,
         wire: &[OutletId],
     ) -> TractResult<OutletId> {
-        use super::winograd::{WinogradInput, WinogradOutput};
-        use tract_linalg::winograd::{Geometry, transform_kernel};
+        use super::winograd::WinogradConv;
+        use tract_linalg::winograd::Geometry;
         let &[x, kernel, bias] = wire else { bail!("Wrong number of inputs") };
         let x_fact = model.outlet_fact(x)?.clone();
         let dt = x_fact.datum_type;
@@ -887,37 +887,29 @@ impl Conv {
             let k = model.outlet_fact(wire)?.konst.clone().context("Winograd needs constants")?;
             Ok(k.cast_to::<f32>()?.into_owned().into_arc_tensor())
         };
-        let u = transform_kernel(konst(kernel)?.try_as_plain_ram()?.as_slice::<f32>()?, co, ci);
+        let kernel = konst(kernel)?;
         let bias = konst(bias)?;
         let bias = match bias.try_as_plain_ram()?.as_slice::<f32>()? {
             [b] => vec![*b; co],
             b => b.to_vec(),
         };
-        let u = model
-            .add_const(format!("{name}.winograd_kernel"), Tensor::from_shape(&[36, co, ci], &u)?)?;
-        let bias =
-            model.add_const(format!("{name}.winograd_bias"), Tensor::from_shape(&[co], &bias)?)?;
+        let plan = WinogradConv {
+            plan: Arc::new(tract_linalg::winograd_conv::WinogradConv::new(
+                kernel.try_as_plain_ram()?.as_slice::<f32>()?,
+                &bias,
+                (ci, co),
+                geo,
+                TRACT_WINOGRAD_BLOCK_BYTES.get(),
+            )?),
+            geo,
+            co,
+        };
         let x = if dt == f32::datum_type() {
             x
         } else {
             model.wire_node(format!("{name}.as_f32"), cast(f32::datum_type()), &[x])?[0]
         };
-        let v = model.wire_node(
-            format!("{name}.winograd_input"),
-            WinogradInput { geo, channels: ci },
-            &[x],
-        )?[0];
-        let axes = "pmk,pkn->pmn".parse()?;
-        let m = model.wire_node(
-            format!("{name}.winograd_product"),
-            EinSum::new(axes, f32::datum_type()),
-            &[u, v],
-        )?[0];
-        let y = model.wire_node(
-            format!("{name}.winograd_output"),
-            WinogradOutput { geo, channels: co },
-            &[m, bias],
-        )?[0];
+        let y = model.wire_node(format!("{name}.winograd"), plan, &[x])?[0];
         if dt == f32::datum_type() { Ok(y) } else { Ok(model.wire_node(name, cast(dt), &[y])?[0]) }
     }
 
@@ -1730,6 +1722,19 @@ crate::declare_knob!(
     "Disable the Winograd F(4,3) 3x3 convolution, falling back to im2col and a matrix product."
 );
 crate::declare_knob!(
+    prepare TRACT_WINOGRAD_BLOCK_BYTES,
+    usize,
+    default_winograd_block_bytes(),
+    "Bytes of transformed input and products a Winograd convolution keeps per block of tiles. Defaults to half of one core's share of L2."
+);
+
+fn default_winograd_block_bytes() -> usize {
+    let info = tract_linalg::cache::cache_info();
+    let share = info.l2 / info.l2_sharers.max(1);
+    if share == 0 { 512 << 10 } else { share / 2 }
+}
+
+crate::declare_knob!(
     prepare TRACT_ENABLE_WINOGRAD,
     bool,
     false,
@@ -2134,7 +2139,7 @@ mod test {
 
     #[test]
     fn winograd_matches_im2col() -> TractResult<()> {
-        use crate::ops::cnn::conv::winograd::WinogradInput;
+        use crate::ops::cnn::conv::winograd::WinogradConv;
         use tract_data::knobs::KnobScope;
         let on = KnobScope::new([("TRACT_ENABLE_WINOGRAD", "1")]).unwrap();
         let off = KnobScope::new([("TRACT_DISABLE_WINOGRAD", "1")]).unwrap();
@@ -2166,7 +2171,7 @@ mod test {
                 })
             };
             let (model, got) = run(&on)?;
-            ensure!(model.nodes().iter().any(|n| n.op_is::<WinogradInput>()), "{h}x{w}");
+            ensure!(model.nodes().iter().any(|n| n.op_is::<WinogradConv>()), "{h}x{w}");
             let (_, want) = run(&off)?;
             let approx =
                 if half { Approximation::SuperApproximate } else { Approximation::Approximate };

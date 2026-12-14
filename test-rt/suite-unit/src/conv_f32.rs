@@ -451,9 +451,10 @@ pub fn winograd_sized(
     })
 }
 
-/// A conv test run with the CPU Winograd F(4,3) path forced on, whatever the host.
+/// A conv test run with the CPU Winograd F(4,3) path forced on, whatever the host, in blocks of
+/// tiles of the given byte size.
 #[derive(Debug, Clone)]
-pub struct WinogradForced<T>(pub T);
+pub struct WinogradForced<T>(pub T, pub usize);
 
 impl<T: Test + Clone> Test for WinogradForced<T> {
     fn run_with_approx(
@@ -462,8 +463,11 @@ impl<T: Test + Clone> Test for WinogradForced<T> {
         runtime: &dyn Runtime,
         approx: Approximation,
     ) -> TestResult {
-        let scope =
-            tract_core::tract_data::knobs::KnobScope::new([("TRACT_ENABLE_WINOGRAD", "1")])?;
+        let block = self.1.to_string();
+        let scope = tract_core::tract_data::knobs::KnobScope::new([
+            ("TRACT_ENABLE_WINOGRAD", "1"),
+            ("TRACT_WINOGRAD_BLOCK_BYTES", block.as_str()),
+        ])?;
         scope.enter(|| self.0.run_with_approx(id, runtime, approx))
     }
 }
@@ -2079,7 +2083,10 @@ pub fn suite() -> TractResult<TestSuite> {
         ("winograd_cpu_valid", [13, 22], 24, 40, PaddingSpec::Valid, true),
         ("winograd_cpu_one_tile", [4, 4], 17, 16, same(), true),
     ] {
-        suite.add(name, WinogradForced(winograd_sized(1, hw, c, o, pad, bias)?));
+        for (suffix, block) in [("", 4 << 20), ("_small_blocks", 8 << 10)] {
+            let problem = winograd_sized(1, hw, c, o, pad.clone(), bias)?;
+            suite.add(format!("{name}{suffix}"), WinogradForced(problem, block));
+        }
     }
 
     Ok(suite)

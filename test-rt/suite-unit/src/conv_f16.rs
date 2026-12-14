@@ -156,7 +156,10 @@ pub fn suite() -> TractResult<TestSuite> {
         ("winograd_cpu_incomplete_tiles", [18, 18], 32, 16, same(), false),
         ("winograd_cpu_valid", [13, 22], 24, 40, PaddingSpec::Valid, true),
     ] {
-        suite.add(name, crate::conv_f32::WinogradForced(winograd(1, hw, c, o, pad, bias)?));
+        for (suffix, block) in [("", 4 << 20), ("_small_blocks", 8 << 10)] {
+            let problem = winograd(1, hw, c, o, pad.clone(), bias)?;
+            suite.add(format!("{name}{suffix}"), crate::conv_f32::WinogradForced(problem, block));
+        }
     }
 
     Ok(suite)
