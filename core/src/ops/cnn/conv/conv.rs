@@ -829,6 +829,98 @@ impl Conv {
         Ok(model.wire_node(name, op, &[x, kernel[0], bias])?[0])
     }
 
+    /// Whether this convolution runs as Winograd F(4,3): group-1 f16 or f32 OIHW NCHW 3x3, stride
+    /// and dilation 1, over a single image of concrete shape, with a constant kernel and bias and
+    /// at least `MIN_WINOGRAD_CHANNELS` channels each way, on a host with no matrix unit unless
+    /// `TRACT_ENABLE_WINOGRAD` is set.
+    fn can_winograd(&self, model: &TypedModel, node: &TypedNode) -> bool {
+        let input_fact = &model.nodes[node.inputs[0].node].outputs[node.inputs[0].slot].fact;
+        let constant = |ix: usize| {
+            model
+                .outlet_fact(node.inputs[ix])
+                .ok()
+                .and_then(|f| f.konst.as_ref())
+                .is_some_and(|k| k.datum_type().is_float() && k.is_plain())
+        };
+        let enabled = !TRACT_DISABLE_WINOGRAD.get()
+            && (TRACT_ENABLE_WINOGRAD.get() || cfg!(target_arch = "aarch64") && !matrix_unit());
+        enabled
+            && !self.quantized
+            && matches!(input_fact.datum_type, DatumType::F32 | DatumType::F16)
+            && self.out_dt == input_fact.datum_type
+            && self.group == 1
+            && self.kernel_fmt == KernelFormat::OIHW
+            && self.pool_spec.data_format == crate::ops::nn::DataFormat::NCHW
+            && self.pool_spec.kernel_shape[..] == [3, 3]
+            && (0..2).all(|ax| self.pool_spec.stride(ax) == 1 && self.pool_spec.dilation(ax) == 1)
+            && self.input_channels().min(self.output_channels()) >= MIN_WINOGRAD_CHANNELS
+            && input_fact.shape.as_concrete().is_some_and(|s| s[0] == 1)
+            && constant(1)
+            && constant(2)
+    }
+
+    fn wire_as_winograd(
+        &self,
+        model: &mut TypedModel,
+        name: &str,
+        wire: &[OutletId],
+    ) -> TractResult<OutletId> {
+        use super::winograd::{WinogradInput, WinogradOutput};
+        use tract_linalg::winograd::{Geometry, transform_kernel};
+        let &[x, kernel, bias] = wire else { bail!("Wrong number of inputs") };
+        let x_fact = model.outlet_fact(x)?.clone();
+        let dt = x_fact.datum_type;
+        let x_shape = x_fact.shape.as_concrete().context("Winograd needs a concrete shape")?;
+        let ConcretePoolGeometry { input_shape, patch, output_shape } =
+            self.pool_spec.compute_geo(&x_fact.shape)?.to_concrete(x_shape)?.into_owned();
+        let (in_hw, out_hw) = (input_shape.hw_dims(), output_shape.hw_dims());
+        let geo = Geometry {
+            in_h: in_hw[0],
+            in_w: in_hw[1],
+            pad_h: patch.pad_before[0],
+            pad_w: patch.pad_before[1],
+            out_h: out_hw[0],
+            out_w: out_hw[1],
+        };
+        let (ci, co) = (self.input_channels(), self.output_channels());
+        let konst = |wire: OutletId| -> TractResult<Arc<Tensor>> {
+            let k = model.outlet_fact(wire)?.konst.clone().context("Winograd needs constants")?;
+            Ok(k.cast_to::<f32>()?.into_owned().into_arc_tensor())
+        };
+        let u = transform_kernel(konst(kernel)?.try_as_plain_ram()?.as_slice::<f32>()?, co, ci);
+        let bias = konst(bias)?;
+        let bias = match bias.try_as_plain_ram()?.as_slice::<f32>()? {
+            [b] => vec![*b; co],
+            b => b.to_vec(),
+        };
+        let u = model
+            .add_const(format!("{name}.winograd_kernel"), Tensor::from_shape(&[36, co, ci], &u)?)?;
+        let bias =
+            model.add_const(format!("{name}.winograd_bias"), Tensor::from_shape(&[co], &bias)?)?;
+        let x = if dt == f32::datum_type() {
+            x
+        } else {
+            model.wire_node(format!("{name}.as_f32"), cast(f32::datum_type()), &[x])?[0]
+        };
+        let v = model.wire_node(
+            format!("{name}.winograd_input"),
+            WinogradInput { geo, channels: ci },
+            &[x],
+        )?[0];
+        let axes = "pmk,pkn->pmn".parse()?;
+        let m = model.wire_node(
+            format!("{name}.winograd_product"),
+            EinSum::new(axes, f32::datum_type()),
+            &[u, v],
+        )?[0];
+        let y = model.wire_node(
+            format!("{name}.winograd_output"),
+            WinogradOutput { geo, channels: co },
+            &[m, bias],
+        )?[0];
+        if dt == f32::datum_type() { Ok(y) } else { Ok(model.wire_node(name, cast(dt), &[y])?[0]) }
+    }
+
     /// Eligibility for the direct register-blocked conv (see `blocked.rs`):
     /// f32 NCHW, kernel width 1 (extent on H only), unit stride/dilation on the
     /// contiguous W axis, grouped with a *small* number of out-channels per group
@@ -1457,6 +1549,15 @@ impl TypedOp for Conv {
                 patch.shunt_outside(model, node.id.into(), wire[0])?;
                 patch.obliterate(node.id)?;
                 Ok(Some(patch))
+            } else if self.can_winograd(model, node) {
+                let mut patch = TypedModelPatch::new("winograd");
+                let inputs = patch.taps(model, &node.inputs)?;
+                let wire = self
+                    .wire_as_winograd(&mut patch, &node.name, &inputs)
+                    .context("wire_as_winograd")?;
+                patch.shunt_outside(model, OutletId::new(node.id, 0), wire)?;
+                patch.obliterate(node.id)?;
+                Ok(Some(patch))
             } else if let Some(op) = self.try_blocked_conv(input_fact) {
                 // Direct register-blocked conv for the small-ocg NCHW kw=1 class;
                 // beats lazy im2col by avoiding the gather + wasted M-tile matmul.
@@ -1602,6 +1703,38 @@ const MAX_DIRECT_SPATIAL_K: usize = 64;
 /// reads its inputs one point at a time, where im2col packs each input once.
 const MAX_DIRECT_SPATIAL_W_STRIDE: usize = 2;
 
+/// The fewest input and output channels a Winograd convolution takes: below it, the tile
+/// transforms cost more than the multiplications they save.
+const MIN_WINOGRAD_CHANNELS: usize = 16;
+
+/// Whether this host has a matrix unit, whose matmul kernels beat Winograd.
+fn matrix_unit() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        tract_linalg::arm64::has_sme() || tract_linalg::arm64::has_amx()
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+    {
+        tract_linalg::arm64::has_sme()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+crate::declare_knob!(
+    prepare TRACT_DISABLE_WINOGRAD,
+    bool,
+    false,
+    "Disable the Winograd F(4,3) 3x3 convolution, falling back to im2col and a matrix product."
+);
+crate::declare_knob!(
+    prepare TRACT_ENABLE_WINOGRAD,
+    bool,
+    false,
+    "Use the Winograd F(4,3) 3x3 convolution on hosts with a matrix unit or not on aarch64, where it is off by default."
+);
 crate::declare_knob!(
     prepare TRACT_DISABLE_DIRECT_SPATIAL,
     bool,
@@ -1996,6 +2129,49 @@ mod test {
         check_pointwise(81, 79, 16, 32, true)?;
         check_pointwise(5, 7, 3, 5, false)?;
         check_pointwise(4, 16, 4, 8, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn winograd_matches_im2col() -> TractResult<()> {
+        use crate::ops::cnn::conv::winograd::WinogradInput;
+        use tract_data::knobs::KnobScope;
+        let on = KnobScope::new([("TRACT_ENABLE_WINOGRAD", "1")]).unwrap();
+        let off = KnobScope::new([("TRACT_DISABLE_WINOGRAD", "1")]).unwrap();
+        for (h, w, ic, oc, padding, half) in [
+            (9, 11, 16, 20, SameUpper, false),
+            (18, 18, 32, 16, SameUpper, false),
+            (7, 5, 16, 16, Valid, false),
+            (4, 4, 16, 16, SameUpper, false),
+            (30, 33, 24, 32, SameUpper, false),
+            (13, 17, 24, 32, SameUpper, true),
+        ] {
+            let input = filled(&[1, ic, h, w], |i| ((i * 7) % 13) as f32 / 4. - 1.5);
+            let kernel = filled(&[oc, ic, 3, 3], |i| ((i * 5) % 11) as f32 / 8. - 0.6);
+            let run = |scope: &KnobScope| {
+                scope.enter(|| {
+                    run_lazy(
+                        NCHW,
+                        &input,
+                        &kernel,
+                        padding.clone(),
+                        None,
+                        None,
+                        1,
+                        ic,
+                        oc,
+                        tvec![3, 3],
+                        half,
+                    )
+                })
+            };
+            let (model, got) = run(&on)?;
+            ensure!(model.nodes().iter().any(|n| n.op_is::<WinogradInput>()), "{h}x{w}");
+            let (_, want) = run(&off)?;
+            let approx =
+                if half { Approximation::SuperApproximate } else { Approximation::Approximate };
+            got.close_enough(&want, approx).with_context(|| format!("{h}x{w} ic{ic} oc{oc}"))?;
+        }
         Ok(())
     }
 

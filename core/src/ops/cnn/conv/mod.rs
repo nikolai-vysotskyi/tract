@@ -7,6 +7,7 @@ mod direct_spatial;
 mod im2col;
 mod lazy_im2col;
 mod q_sum_b;
+mod winograd;
 
 use crate::internal::*;
 use crate::ops::cnn::Deconv;

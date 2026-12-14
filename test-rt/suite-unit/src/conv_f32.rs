@@ -451,6 +451,23 @@ pub fn winograd_sized(
     })
 }
 
+/// A conv test run with the CPU Winograd F(4,3) path forced on, whatever the host.
+#[derive(Debug, Clone)]
+pub struct WinogradForced<T>(pub T);
+
+impl<T: Test + Clone> Test for WinogradForced<T> {
+    fn run_with_approx(
+        &self,
+        id: &'static str,
+        runtime: &dyn Runtime,
+        approx: Approximation,
+    ) -> TestResult {
+        let scope =
+            tract_core::tract_data::knobs::KnobScope::new([("TRACT_ENABLE_WINOGRAD", "1")])?;
+        scope.enter(|| self.0.run_with_approx(id, runtime, approx))
+    }
+}
+
 /// `view` reduced to the `keep` axes, in that order, every other axis fixed at its `coords` entry.
 fn keep_axes<S: RawData, D: Dimension>(
     mut view: ArrayBase<S, IxDyn>,
@@ -2056,6 +2073,14 @@ pub fn suite() -> TractResult<TestSuite> {
     suite.add("winograd_same", winograd_sized(1, [67, 70], 9, 250, same(), false)?);
     suite.add("winograd_valid", winograd_sized(2, [50, 47], 250, 7, PaddingSpec::Valid, false)?);
     suite.add("winograd_bias", winograd_sized(1, [64, 64], 17, 240, same(), true)?);
+    for (name, hw, c, o, pad, bias) in [
+        ("winograd_cpu_same", [37, 41], 16, 24, same(), true),
+        ("winograd_cpu_incomplete_tiles", [18, 18], 32, 16, same(), false),
+        ("winograd_cpu_valid", [13, 22], 24, 40, PaddingSpec::Valid, true),
+        ("winograd_cpu_one_tile", [4, 4], 17, 16, same(), true),
+    ] {
+        suite.add(name, WinogradForced(winograd_sized(1, hw, c, o, pad, bias)?));
+    }
 
     Ok(suite)
 }

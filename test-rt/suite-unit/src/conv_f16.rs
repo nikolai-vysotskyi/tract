@@ -151,6 +151,13 @@ pub fn suite() -> TractResult<TestSuite> {
     suite.add("winograd_same", winograd(1, [67, 70], 9, 250, same(), false)?);
     suite.add("winograd_valid", winograd(2, [50, 47], 250, 7, PaddingSpec::Valid, false)?);
     suite.add("winograd_bias", winograd(1, [64, 64], 17, 240, same(), true)?);
+    for (name, hw, c, o, pad, bias) in [
+        ("winograd_cpu_same", [37, 41], 16, 24, same(), true),
+        ("winograd_cpu_incomplete_tiles", [18, 18], 32, 16, same(), false),
+        ("winograd_cpu_valid", [13, 22], 24, 40, PaddingSpec::Valid, true),
+    ] {
+        suite.add(name, crate::conv_f32::WinogradForced(winograd(1, hw, c, o, pad, bias)?));
+    }
 
     Ok(suite)
 }
