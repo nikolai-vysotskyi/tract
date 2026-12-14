@@ -2,6 +2,7 @@ use tract_data::half::f16;
 
 mod by_scalar;
 mod depthwise;
+mod gelu;
 mod hardswish;
 mod leaky_relu;
 mod max;
@@ -10,6 +11,7 @@ mod sum;
 mod unicast;
 pub use by_scalar::*;
 pub use depthwise::depthwise_rows_f16;
+pub use gelu::*;
 pub use hardswish::*;
 pub use leaky_relu::*;
 pub use max::*;
