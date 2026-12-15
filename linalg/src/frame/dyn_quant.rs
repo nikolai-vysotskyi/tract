@@ -13,12 +13,12 @@ use std::sync::Arc;
 
 use tract_data::internal::*;
 
+use crate::WeightType;
 use crate::mmm::{
     AsInputValue, EagerPackedInput, FusedSpec, MMMInputValue, MatMatMul, MmmDispatch,
     PackedExoticFact, Query, ScratchSpace,
 };
 use crate::pack::PackedI8K4;
-use crate::WeightType;
 
 /// A float type [`DynQuantGemm::run`] reads activations from and writes results to.
 pub trait DynQuantElem: Copy {
