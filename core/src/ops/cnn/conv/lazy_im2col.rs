@@ -550,20 +550,37 @@ impl LazyIm2colInput {
         for (t, inside) in tap_inside.iter_mut().enumerate().take(taps) {
             *inside = masks.iter().all(|m| m & (1 << t) != 0);
         }
+        let run8 = n_offsets.len() == 8 && self.is_run::<T>(&n_range);
+        let mut lanes = [0u8; 64];
+        if run8 {
+            for (t, lane) in lanes.iter_mut().enumerate().take(taps) {
+                *lane =
+                    masks.iter().enumerate().fold(0, |b, (j, m)| b | (((m >> t & 1) as u8) << j));
+            }
+        }
         unsafe {
             let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
             for k in k_range {
                 let t = k as usize % taps;
                 let ptr =
                     ptr.wrapping_offset(*self.im2col.k_byte_offsets.get_unchecked(k as usize));
-                if tap_inside[t] {
+                if run8 {
+                    let src = ptr.wrapping_offset(n_offsets[0]) as *const T;
+                    let lanes = lanes[t];
+                    let row: [T; 8] = if lanes == 0xff {
+                        *(src as *const [T; 8])
+                    } else {
+                        std::array::from_fn(|j| {
+                            if lanes >> j & 1 != 0 { *src.add(j) } else { T::default() }
+                        })
+                    };
+                    writer.write_slice(&row);
+                } else if tap_inside[t] {
                     let (chunks, rest) = n_offsets.as_chunks::<8>();
                     for chunk in chunks {
                         let v: [T; 8] =
                             std::array::from_fn(|i| *(ptr.wrapping_offset(chunk[i]) as *const T));
-                        for v in v {
-                            writer.write(v);
-                        }
+                        writer.write_slice(&v);
                     }
                     for offset in rest {
                         writer.write(*(ptr.wrapping_offset(*offset) as *const T));
@@ -584,9 +601,7 @@ impl LazyIm2colInput {
                     let mut i = 0;
                     while i + 8 <= n_offsets.len() {
                         let v: [T; 8] = std::array::from_fn(|j| *at(i + j));
-                        for v in v {
-                            writer.write(v);
-                        }
+                        writer.write_slice(&v);
                         i += 8;
                     }
                     while i < n_offsets.len() {
