@@ -550,9 +550,12 @@ impl LazyIm2colInput {
         for (t, inside) in tap_inside.iter_mut().enumerate().take(taps) {
             *inside = masks.iter().all(|m| m & (1 << t) != 0);
         }
-        let run8 = n_offsets.len() == 8 && self.is_run::<T>(&n_range);
+        let stride = self
+            .run_step(&n_range)
+            .filter(|s| n_offsets.len() == 8 && *s > 0 && s % size_of::<T>() as isize == 0)
+            .map(|s| s / size_of::<T>() as isize);
         let mut lanes = [0u8; 64];
-        if run8 {
+        if stride.is_some() {
             for (t, lane) in lanes.iter_mut().enumerate().take(taps) {
                 *lane =
                     masks.iter().enumerate().fold(0, |b, (j, m)| b | (((m >> t & 1) as u8) << j));
@@ -564,14 +567,18 @@ impl LazyIm2colInput {
                 let t = k as usize % taps;
                 let ptr =
                     ptr.wrapping_offset(*self.im2col.k_byte_offsets.get_unchecked(k as usize));
-                if run8 {
+                if let Some(stride) = stride {
                     let src = ptr.wrapping_offset(n_offsets[0]) as *const T;
                     let lanes = lanes[t];
-                    let row: [T; 8] = if lanes == 0xff {
+                    let row: [T; 8] = if lanes == 0xff && stride == 1 {
                         *(src as *const [T; 8])
                     } else {
                         std::array::from_fn(|j| {
-                            if lanes >> j & 1 != 0 { *src.add(j) } else { T::default() }
+                            if lanes >> j & 1 != 0 {
+                                *src.offset(j as isize * stride)
+                            } else {
+                                T::default()
+                            }
                         })
                     };
                     writer.write_slice(&row);
