@@ -61,7 +61,8 @@ pub const MIN_NHWC_CHANNELS: usize = 64;
 
 /// Whether a depthwise convolution with `channels` channels and output rows `width` long prefers NHWC. NHWC vectorizes and threads along the channels and NCHW along the rows, so it prefers the layout whose
 /// innermost axis is longer, with at least [`MIN_NHWC_CHANNELS`] channels to fill vector lanes and cores. A strided
-/// convolution always prefers NHWC: NCHW reads its rows with a stride, NHWC still reads contiguous channels.
+/// convolution of 32-bit or wider values always prefers NHWC: NCHW reads its rows with a stride, NHWC still reads
+/// contiguous channels. With 16-bit values the NCHW strided kernel is cheaper than the transposes NHWC costs.
 pub fn prefer_nhwc(model: &TypedModel, conv: &TypedNode) -> TractResult<Option<bool>> {
     let Some(op) = conv.op_as::<Conv>() else { return Ok(None) };
     let input =
@@ -72,7 +73,8 @@ pub fn prefer_nhwc(model: &TypedModel, conv: &TypedNode) -> TractResult<Option<b
     else {
         return Ok(None);
     };
-    let strided = op.pool_spec.strides().iter().any(|s| *s > 1);
+    let wide = model.outlet_fact(conv.inputs[0])?.datum_type.size_of() > 2;
+    let strided = wide && op.pool_spec.strides().iter().any(|s| *s > 1);
     Ok(Some(strided || channels >= MIN_NHWC_CHANNELS.max(width)))
 }
 
@@ -348,6 +350,22 @@ mod tests {
         model.refresh_output_facts().unwrap();
         let dw = model.node_by_name("dw").unwrap();
         assert_eq!(prefer_nhwc(&model, dw).unwrap(), Some(true), "{model}");
+    }
+
+    #[test]
+    fn strided_depthwise_on_16_bit_values_follows_the_shape_rule() {
+        use crate::floats::FloatPrecisionTranslator;
+        use crate::optim::cnn_layout::prefer_nhwc;
+        use crate::transform::ModelTransform;
+        let mut model = pw_dw_pw(32, 64);
+        let dw = model.node_id_by_name("dw").unwrap();
+        model.node_mut(dw).op_as_mut::<Conv>().unwrap().pool_spec.strides = Some(tvec!(2, 2));
+        model.refresh_output_facts().unwrap();
+        FloatPrecisionTranslator::new(f32::datum_type(), f16::datum_type())
+            .transform(&mut model)
+            .unwrap();
+        let dw = model.node_by_name("dw").unwrap();
+        assert_eq!(prefer_nhwc(&model, dw).unwrap(), Some(false), "{model}");
     }
 
     /// A pointwise convolution between two dense ones in an NHWC model makes the minimum cut move the model to NCHW
