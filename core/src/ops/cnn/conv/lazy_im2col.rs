@@ -654,6 +654,13 @@ impl MMMInputValue for LazyIm2colInput {
     }
 }
 
+crate::declare_knob!(
+    prepare TRACT_DIAG_GATHER,
+    usize,
+    0,
+    "Diagnostic, garbage output: 1 skips every panel gather, 2 skips border panels, 3 gathers each full panel twice, 4 skips interior panels."
+);
+
 impl LazyIm2colInput {
     fn do_panel<T: Datum + Copy>(&self, i: usize, buffer: Option<*mut u8>) -> *const u8 {
         let r = self.im2col.packer.r;
@@ -663,6 +670,25 @@ impl LazyIm2colInput {
         let mn_range = mn_start as isize..mn_end as isize;
         let k_range = 0..k as isize;
         let packed = buffer.unwrap();
+        let diag = TRACT_DIAG_GATHER.get();
+        if diag != 0 {
+            let border =
+                !self.im2col.axis_tap_masks.is_empty() && !self.im2col.interior(mn_start..mn_end);
+            let skip = match diag {
+                1 => true,
+                2 => border,
+                4 => !border,
+                _ => false,
+            };
+            if skip {
+                return packed;
+            }
+            if diag == 3 && mn_range.len() == r {
+                let mut writer =
+                    self.im2col.packer.write_single_panel_with_k_outer(packed as *mut T);
+                self.write(&mut writer, k_range.clone(), mn_range.clone());
+            }
+        }
         if mn_range.len() == r && mn_start.is_multiple_of(r) {
             let mut writer = self.im2col.packer.write_single_panel_with_k_outer(packed as *mut T);
             self.write(&mut writer, k_range, mn_range);
