@@ -394,9 +394,77 @@ impl ResampleElement for f16 {
     }
 }
 
+/// Planes resampled together, so that one column lookup serves all of them.
+const PLANE_LANES: usize = 4;
+
+/// An output column whose two taps are both live.
+#[derive(Clone, Copy)]
+struct Column {
+    first: u32,
+    second: u32,
+    first_weight: f32,
+    second_weight: f32,
+}
+
+impl Column {
+    fn all(cols: &TwoTaps) -> Option<Vec<Column>> {
+        cols.first
+            .iter()
+            .zip(&cols.first_weight)
+            .zip(&cols.second)
+            .map(|((&i, &w), second)| {
+                let (j, v) = (*second)?;
+                Some(Column {
+                    first: u32::try_from(i).ok()?,
+                    second: u32::try_from(j).ok()?,
+                    first_weight: w,
+                    second_weight: v,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Vertical blend of the two rows output row `y` reads, as one F32 row.
+fn blend_rows<T: ResampleElement>(
+    plane: &[T],
+    rows: &TwoTaps,
+    y: usize,
+    scratch: (&mut [f32], &mut [f32]),
+    mid: &mut [f32],
+) {
+    let w_in = mid.len();
+    let (w, a) = (rows.first_weight[y], &plane[rows.first[y] * w_in..][..w_in]);
+    let a = T::widen(a, scratch.0);
+    if let Some((j, v)) = rows.second[y] {
+        let b = T::widen(&plane[j * w_in..][..w_in], scratch.1);
+        for ((m, a), b) in mid.iter_mut().zip(a).zip(b) {
+            *m = 0.0 + w * a + v * b;
+        }
+    } else {
+        for (m, a) in mid.iter_mut().zip(a) {
+            *m = 0.0 + w * a;
+        }
+    }
+}
+
 /// Resamples the trailing `(height, width)` planes of `input` into `output` through one F32
 /// row of the vertical result at a time.
 fn resample_two_tap<T: ResampleElement>(
+    input: &[T],
+    output: &mut [T],
+    dims_in: (usize, usize),
+    dims_out: (usize, usize),
+    rows: &TwoTaps,
+    cols: &TwoTaps,
+) {
+    match Column::all(cols) {
+        Some(columns) => resample_lanes(input, output, dims_in, dims_out, rows, &columns),
+        None => resample_scalar(input, output, dims_in, dims_out, rows, cols),
+    }
+}
+
+fn resample_scalar<T: ResampleElement>(
     input: &[T],
     output: &mut [T],
     (h_in, w_in): (usize, usize),
@@ -408,18 +476,7 @@ fn resample_two_tap<T: ResampleElement>(
     let (mut mid, mut line) = (vec![0f32; w_in], vec![0f32; w_out]);
     for (src, dst) in input.chunks_exact(h_in * w_in).zip(output.chunks_exact_mut(h_out * w_out)) {
         for (y, dst) in dst.chunks_exact_mut(w_out).enumerate() {
-            let (w, a) = (rows.first_weight[y], &src[rows.first[y] * w_in..][..w_in]);
-            let a = T::widen(a, &mut scratch_a);
-            if let Some((j, v)) = rows.second[y] {
-                let b = T::widen(&src[j * w_in..][..w_in], &mut scratch_b);
-                for ((m, a), b) in mid.iter_mut().zip(a).zip(b) {
-                    *m = 0.0 + w * a + v * b;
-                }
-            } else {
-                for (m, a) in mid.iter_mut().zip(a) {
-                    *m = 0.0 + w * a;
-                }
-            }
+            blend_rows(src, rows, y, (&mut scratch_a, &mut scratch_b), &mut mid);
             for (x, l) in line.iter_mut().enumerate() {
                 let mut acc = 0.0 + cols.first_weight[x] * mid[cols.first[x]];
                 if let Some((j, v)) = cols.second[x] {
@@ -428,6 +485,52 @@ fn resample_two_tap<T: ResampleElement>(
                 *l = acc;
             }
             T::narrow(&line, dst);
+        }
+    }
+}
+
+/// Same arithmetic as [`resample_scalar`], with up to [`PLANE_LANES`] planes interleaved after
+/// the vertical blend so that each column lookup loads all of them at once.
+fn resample_lanes<T: ResampleElement>(
+    input: &[T],
+    output: &mut [T],
+    (h_in, w_in): (usize, usize),
+    (h_out, w_out): (usize, usize),
+    rows: &TwoTaps,
+    columns: &[Column],
+) {
+    let (plane_in, plane_out) = (h_in * w_in, h_out * w_out);
+    let (mut scratch_a, mut scratch_b) = (vec![0f32; w_in], vec![0f32; w_in]);
+    let mut mids: [Vec<f32>; PLANE_LANES] = std::array::from_fn(|_| vec![0f32; w_in]);
+    let mut lines: [Vec<f32>; PLANE_LANES] = std::array::from_fn(|_| vec![0f32; w_out]);
+    let mut packed = vec![[0f32; PLANE_LANES]; w_in];
+    let mut blended = vec![[0f32; PLANE_LANES]; w_out];
+    for (src, dst) in
+        input.chunks(PLANE_LANES * plane_in).zip(output.chunks_mut(PLANE_LANES * plane_out))
+    {
+        let planes = src.len() / plane_in;
+        for y in 0..h_out {
+            for (p, mid) in mids.iter_mut().enumerate().take(planes) {
+                let plane = &src[p * plane_in..][..plane_in];
+                blend_rows(plane, rows, y, (&mut scratch_a, &mut scratch_b), mid);
+            }
+            let [m0, m1, m2, m3] = &mids;
+            for ((((p, a), b), c), d) in packed.iter_mut().zip(m0).zip(m1).zip(m2).zip(m3) {
+                *p = [*a, *b, *c, *d];
+            }
+            for (o, c) in blended.iter_mut().zip(columns) {
+                let (a, b) = (packed[c.first as usize], packed[c.second as usize]);
+                *o = std::array::from_fn(|l| 0.0 + c.first_weight * a[l] + c.second_weight * b[l]);
+            }
+            let [l0, l1, l2, l3] = &mut lines;
+            for ((((o, a), b), c), d) in
+                blended.iter().zip(&mut *l0).zip(&mut *l1).zip(&mut *l2).zip(&mut *l3)
+            {
+                (*a, *b, *c, *d) = (o[0], o[1], o[2], o[3]);
+            }
+            for (p, line) in lines.iter().enumerate().take(planes) {
+                T::narrow(line, &mut dst[p * plane_out + y * w_out..][..w_out]);
+            }
         }
     }
 }
