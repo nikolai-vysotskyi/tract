@@ -544,6 +544,20 @@ pub trait PackingWriter<T: Copy> {
         }
     }
 
+    /// Write one row of `R` consecutive values per entry of `offsets`, the row of entry `o`
+    /// starting `o` bytes after `base`. Same output as a `write_slice` per row.
+    ///
+    /// # Safety
+    /// Every row, `R` values from `base` plus its offset, must be readable.
+    #[inline]
+    unsafe fn write_rows<const R: usize>(&mut self, base: *const u8, offsets: &[isize]) {
+        for offset in offsets {
+            self.write_slice(unsafe {
+                std::slice::from_raw_parts(base.wrapping_offset(*offset) as *const T, R)
+            });
+        }
+    }
+
     /// Write `count` values read from `src`, `stride` elements apart. Same output as
     /// `count` calls to `write`.
     ///
@@ -595,6 +609,29 @@ where
         unsafe {
             std::ptr::copy_nonoverlapping(ts.as_ptr(), self.ptr, ts.len());
             self.ptr = self.ptr.add(ts.len());
+        }
+    }
+
+    #[inline]
+    unsafe fn write_rows<const R: usize>(&mut self, base: *const u8, offsets: &[isize]) {
+        let (chunks, rest) = offsets.as_chunks::<4>();
+        unsafe {
+            let mut dst = self.ptr;
+            for chunk in chunks {
+                for offset in chunk {
+                    std::ptr::copy_nonoverlapping(
+                        base.wrapping_offset(*offset) as *const T,
+                        dst,
+                        R,
+                    );
+                    dst = dst.add(R);
+                }
+            }
+            for offset in rest {
+                std::ptr::copy_nonoverlapping(base.wrapping_offset(*offset) as *const T, dst, R);
+                dst = dst.add(R);
+            }
+            self.ptr = dst;
         }
     }
 }
@@ -1723,6 +1760,27 @@ mod test {
             assert_eq!(sliced, expected);
             assert_eq!(strided, expected);
         }
+    }
+
+    #[test]
+    fn single_panel_write_rows_matches_write_slice() {
+        use super::{KOutSinglePanelWriter, PackingWriter};
+        let src: Vec<u16> = (0..200).collect();
+        let offsets: Vec<isize> = [0usize, 14, 6, 100, 30, 62, 8, 2, 90, 44, 20]
+            .iter()
+            .map(|o| (*o * 2) as isize)
+            .collect();
+        let mut rows = vec![0u16; offsets.len() * 8];
+        let mut slices = vec![0u16; offsets.len() * 8];
+        unsafe {
+            KOutSinglePanelWriter::new(rows.as_mut_ptr())
+                .write_rows::<8>(src.as_ptr() as *const u8, &offsets);
+            let mut w = KOutSinglePanelWriter::new(slices.as_mut_ptr());
+            for o in &offsets {
+                w.write_slice(&src[*o as usize / 2..][..8]);
+            }
+        }
+        assert_eq!(rows, slices);
     }
 
     #[test]

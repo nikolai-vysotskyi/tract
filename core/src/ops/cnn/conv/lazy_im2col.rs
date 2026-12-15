@@ -261,10 +261,7 @@ impl LazyIm2colInput {
             let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
             let ptr = ptr.wrapping_offset(self.im2col.n_byte_offsets[n as usize]);
             let k_range = k_range.start as usize..k_range.end as usize;
-            for k_offset in &self.im2col.k_byte_offsets[k_range] {
-                let row = ptr.wrapping_offset(*k_offset) as *const T;
-                writer.write_slice(std::slice::from_raw_parts(row, R));
-            }
+            writer.write_rows::<R>(ptr, &self.im2col.k_byte_offsets[k_range]);
         }
     }
 
