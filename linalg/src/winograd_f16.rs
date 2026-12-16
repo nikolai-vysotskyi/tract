@@ -22,6 +22,21 @@ const POINTS: usize = 16;
 const LANES: usize = 8;
 const PAD_ELEMENTS: usize = 32;
 
+#[cfg(target_arch = "aarch64")]
+extern_kernel!(fn arm64fp16_mmm_f16_16x8w(
+    a: *const u8,
+    b: *const u8,
+    c: *mut u8,
+    right_panels: usize,
+    k: usize,
+    b_panel_stride: usize,
+    c_row_stride: usize,
+    c_tile_stride: usize
+) -> isize);
+
+type WinogradKernel =
+    unsafe extern "C" fn(*const u8, *const u8, *mut u8, usize, usize, usize, usize, usize) -> isize;
+
 /// Shape of a 3x3, stride 1, dilation 1 convolution over one `[ci, in_h, in_w]` image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Geometry {
@@ -84,6 +99,7 @@ pub struct WinogradF16Conv {
     co: usize,
     mmm: Box<dyn MatMatMul>,
     kernel: Option<unsafe fn(&[FusedKerSpec<f16>]) -> isize>,
+    wino: Option<WinogradKernel>,
     packing: usize,
     b_format: PackedFormat,
     u: Vec<Box<dyn MMMInputValue>>,
@@ -199,6 +215,11 @@ impl WinogradF16Conv {
             let any: &dyn std::any::Any = &*mmm;
             any.downcast_ref::<DynKernel<16, 8, f16>>().map(|k| k.kernel)
         };
+        #[cfg(target_arch = "aarch64")]
+        let wino = (co == 16 && ci > 0 && ci % 4 == 0 && fast.is_some() && packing == 0)
+            .then_some(arm64fp16_mmm_f16_16x8w as WinogradKernel);
+        #[cfg(not(target_arch = "aarch64"))]
+        let wino = None;
         let u = transform_kernel(kernel, co, ci)
             .chunks_exact(co * ci)
             .map(|u| {
@@ -214,6 +235,7 @@ impl WinogradF16Conv {
             co,
             mmm,
             kernel: fast,
+            wino,
             packing,
             b_format,
             u,
@@ -301,7 +323,18 @@ impl WinogradF16Conv {
         for ty0 in (0..geo.tiles_h()).step_by(self.block_rows) {
             let rows = self.block_rows.min(geo.tiles_h() - ty0);
             self.input_block(input, v, &mut stage, (ty0, rows), (point, panel));
-            if let Some(kernel) = fast {
+            if let Some(wino) = self.wino {
+                // SAFETY: one 16-row panel, k is a multiple of 4 and the right panels are whole.
+                unsafe {
+                    self.run_products_wino(
+                        wino,
+                        m_ptr,
+                        v_addr,
+                        (rows, row_tiles),
+                        (point, panel, m_point),
+                    )?;
+                }
+            } else if let Some(kernel) = fast {
                 // SAFETY: the products are co x block_tiles with co a whole number of 16-row
                 // panels and block_tiles a whole number of 8-tile panels, as in the generic path.
                 unsafe {
@@ -339,6 +372,48 @@ impl WinogradF16Conv {
             // SAFETY: the kernels are done with `m`, which only this thread holds.
             let m = unsafe { std::slice::from_raw_parts(m_ptr, self.co * POINTS * m_point) };
             self.output_block(m, m_point, &mut stage, (ty0, rows), output);
+        }
+        Ok(())
+    }
+
+    /// Runs the 16 point products with the dedicated 16x8 kernel, which walks all right panels
+    /// of a point in one call with no per-tile entry or spec dispatch.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_products_wino(
+        &self,
+        kernel: WinogradKernel,
+        m_ptr: *mut f16,
+        v_addr: usize,
+        (rows, row_tiles): (usize, usize),
+        (point, panel, m_point): (usize, usize, usize),
+    ) -> TractResult<()> {
+        let nr = self.mmm.nr();
+        let block_tiles = rows * row_tiles;
+        debug_assert!(block_tiles % nr == 0);
+        let right_panels = block_tiles / nr;
+        let row_byte_stride = 2 * POINTS * m_point;
+        let panel_bytes = 2 * panel;
+        let tile_bytes = 2 * nr;
+        for p in 0..POINTS {
+            let b_base = (v_addr + 2 * p * point) as *const u8;
+            // SAFETY: point `p` of the products is inside the `m` allocation.
+            let c_base = unsafe { m_ptr.add(p * m_point) } as *mut u8;
+            let pa = self.u[p].panel_bytes(0, None)?;
+            // SAFETY: `pa` is a packed 16-row A panel of `ci` rows, `b_base` holds
+            // `right_panels` panels of 8 columns, and the store covers the point's slice of `m`.
+            let err = unsafe {
+                kernel(
+                    pa,
+                    b_base,
+                    c_base,
+                    right_panels,
+                    self.ci,
+                    panel_bytes,
+                    row_byte_stride,
+                    tile_bytes,
+                )
+            };
+            ensure!(err == 0, "Winograd kernel returned error {err}");
         }
         Ok(())
     }
