@@ -20,6 +20,9 @@ use crate::mmm::{
 };
 use crate::pack::PackedI8K4;
 
+#[cfg(target_arch = "aarch64")]
+mod fused;
+
 /// Activation applied to the dequantised output inside a [`DynQuantGemm`] run.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum PostAct {
@@ -111,6 +114,8 @@ fn apply_post_scalar<T: DynQuantElem>(
 pub trait DynQuantElem: Copy {
     /// Whether row-major packing ranges and packs 16-column groups together.
     const PANEL_ROW_PACK: bool = true;
+    #[doc(hidden)]
+    const FUSED_KIND: u8 = 0;
 
     fn to_f32(self) -> f32;
     fn from_f32(v: f32) -> Self;
@@ -282,6 +287,7 @@ pub trait DynQuantElem: Copy {
 
 impl DynQuantElem for f32 {
     const PANEL_ROW_PACK: bool = false;
+    const FUSED_KIND: u8 = 1;
 
     #[inline(always)]
     fn to_f32(self) -> f32 {
@@ -938,6 +944,7 @@ mod neon {
 }
 
 impl DynQuantElem for f16 {
+    const FUSED_KIND: u8 = 2;
     #[inline(always)]
     fn to_f32(self) -> f32 {
         f16::to_f32(self)
@@ -1116,7 +1123,7 @@ mod neon_f16 {
     }
 
     #[inline(always)]
-    unsafe fn narrow(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
+    pub(super) unsafe fn narrow(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
         let out: uint16x8_t;
         unsafe {
             asm!(
@@ -2303,6 +2310,24 @@ impl DynQuantGemm {
         }
         ensure!(x_layout.last_index(k, n) < x.len(), "input too short for its layout");
         ensure!(y_layout.last_index(m, n) < y.len(), "output too short for its layout");
+        #[cfg(target_arch = "aarch64")]
+        if fused::eligible_single::<T>(self, x_layout, y_layout) {
+            return fused::run_single(self, x, x_layout, n, y, y_layout, post);
+        }
+        self.run_with_post_legacy(scratch, x, x_layout, n, y, y_layout, post)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_post_legacy<T: DynQuantElem>(
+        &self,
+        scratch: &mut DynQuantScratch,
+        x: &[T],
+        x_layout: MatrixLayout,
+        n: usize,
+        y: &mut [T],
+        y_layout: MatrixLayout,
+        post: &PostOp<'_, T>,
+    ) -> TractResult<()> {
         let swap = self.weights_as_b.is_some() && y_layout.col_stride == 1;
         let block = self.block_size(swap);
         for n0 in (0..n).step_by(block) {
@@ -2331,13 +2356,36 @@ impl DynQuantGemm {
         post: &PostOp<'_, T>,
     ) -> TractResult<()> {
         ensure!(self.can_chain(next), "gemms can not be chained");
-        let (m1, k1) = (self.m, self.k);
+        let k1 = self.k;
         let m2 = next.m;
         if n == 0 {
             return Ok(());
         }
         ensure!(x_layout.last_index(k1, n) < x.len(), "input too short for its layout");
         ensure!(y_layout.last_index(m2, n) < y.len(), "output too short for its layout");
+        #[cfg(target_arch = "aarch64")]
+        if fused::eligible_chain::<T>(self, next, x_layout, y_layout) {
+            return fused::run_chain(self, next, x, x_layout, n, y, y_layout, mid_act, post);
+        }
+        self.run_chain_legacy(next, scratch1, scratch2, x, x_layout, n, y, y_layout, mid_act, post)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_chain_legacy<T: DynQuantElem>(
+        &self,
+        next: &DynQuantGemm,
+        scratch1: &mut DynQuantScratch,
+        scratch2: &mut DynQuantScratch,
+        x: &[T],
+        x_layout: MatrixLayout,
+        n: usize,
+        y: &mut [T],
+        y_layout: MatrixLayout,
+        mid_act: PostAct,
+        post: &PostOp<'_, T>,
+    ) -> TractResult<()> {
+        let m1 = self.m;
+        let m2 = next.m;
         let swap1 = self.weights_as_b.is_some();
         let swap2 = next.weights_as_b.is_some() && y_layout.col_stride == 1;
         let nr1 = if swap1 { self.mmm.mr() } else { self.mmm.nr() };
@@ -3311,6 +3359,283 @@ mod test {
                     (g.to_f32() - w.to_f32()).abs() <= 2e-3 * w.to_f32().abs().max(1.0),
                     "f16 mid_act={with_mid_act}: {g} != {w}"
                 );
+            }
+        }
+    }
+
+    fn test_gemm(m: usize, k: usize, seed: usize) -> DynQuantGemm {
+        let w: Vec<i8> =
+            (0..m * k).map(|i| ((i * 37 + seed * 13 + 11) % 255) as i32 as i8 / 2).collect();
+        let scale: Vec<f32> = (0..m).map(|i| 0.01 + i as f32 * 0.001).collect();
+        let offset: Vec<f32> = (0..m).map(|i| 0.3 - i as f32 * 0.02).collect();
+        let bias: Vec<f32> = (0..m).map(|i| i as f32 * 0.1 - 1.0).collect();
+        DynQuantGemm::new(&w, m, k, scale, Some(bias)).unwrap().with_offset(offset).unwrap()
+    }
+
+    #[test]
+    fn fused_matches_legacy_f32() {
+        if !cfg!(target_arch = "aarch64") {
+            return;
+        }
+        let shapes = [(1, 1, 1), (8, 4, 8), (13, 7, 19), (48, 96, 300), (40, 160, 1360)];
+        for (m, k, n) in shapes {
+            let gemm = test_gemm(m, k, m + k + n);
+            let x: Vec<f32> =
+                (0..k * n).map(|i| ((i * 53 + 7) % 201) as f32 / 40.0 - 2.5).collect();
+            let other: Vec<f32> =
+                (0..m * n).map(|i| ((i * 29 + 5) % 97) as f32 / 50.0 - 0.8).collect();
+            let rs: Vec<f32> = (0..m).map(|i| 0.5 + i as f32 * 0.02).collect();
+            let sh: Vec<f32> = (0..m).map(|i| i as f32 * 0.01 - 0.05).collect();
+            let xl = MatrixLayout { row_stride: n, col_stride: 1 };
+            let yl = MatrixLayout { row_stride: n, col_stride: 1 };
+            assert!(fused::eligible_single::<f32>(&gemm, xl, yl));
+            let configs: Vec<(Option<&[f32]>, Option<&[f32]>, PostAct, PostBin, bool)> = vec![
+                (None, None, PostAct::None, PostBin::None, false),
+                (None, None, PostAct::HardSwish, PostBin::None, false),
+                (
+                    None,
+                    None,
+                    PostAct::HardSigmoid { alpha: 0.166667, beta: 0.5, lo: 0.0, hi: 1.0 },
+                    PostBin::None,
+                    false,
+                ),
+                (Some(&rs), Some(&sh), PostAct::HardSwish, PostBin::None, false),
+                (None, None, PostAct::None, PostBin::Add, true),
+                (None, None, PostAct::HardSwish, PostBin::Add, true),
+                (
+                    None,
+                    None,
+                    PostAct::HardSigmoid { alpha: 0.166667, beta: 0.5, lo: 0.0, hi: 1.0 },
+                    PostBin::Mul,
+                    true,
+                ),
+            ];
+            for (rsc, shc, act, bin, with_other) in configs {
+                let post = PostOp {
+                    row_scale: rsc,
+                    row_shift: shc,
+                    act,
+                    bin,
+                    other: with_other.then_some(&other[..]),
+                };
+                let mut got = vec![0f32; m * n];
+                let mut want = vec![0f32; m * n];
+                let mut scratch = DynQuantScratch::default();
+                gemm.run_with_post(&mut scratch, &x, xl, n, &mut got, yl, &post).unwrap();
+                gemm.run_with_post_legacy(&mut scratch, &x, xl, n, &mut want, yl, &post).unwrap();
+                let full_cols = n / 4 * 4;
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    let col = i % n;
+                    if col < full_cols {
+                        assert_eq!(
+                            g.to_bits(),
+                            w.to_bits(),
+                            "f32 m={m} k={k} n={n} act={act:?} bin={bin:?} idx={i}: {g} != {w}"
+                        );
+                    } else {
+                        assert_eq!(
+                            g.to_bits(),
+                            w.to_bits(),
+                            "f32 tail m={m} k={k} n={n} idx={i}: {g} != {w}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_matches_legacy_f16() {
+        if !cfg!(target_arch = "aarch64") {
+            return;
+        }
+        let shapes = [(1, 1, 1), (8, 4, 8), (13, 7, 19), (48, 96, 300), (40, 160, 1360)];
+        for (m, k, n) in shapes {
+            let gemm = test_gemm(m, k, m + k + n);
+            let x: Vec<f16> = (0..k * n)
+                .map(|i| f16::from_f32(((i * 53 + 7) % 201) as f32 / 40.0 - 2.5))
+                .collect();
+            let other: Vec<f16> = (0..m * n)
+                .map(|i| f16::from_f32(((i * 29 + 5) % 97) as f32 / 50.0 - 0.8))
+                .collect();
+            let rs: Vec<f32> = (0..m).map(|i| 0.5 + i as f32 * 0.02).collect();
+            let sh: Vec<f32> = (0..m).map(|i| i as f32 * 0.01 - 0.05).collect();
+            let xl = MatrixLayout { row_stride: n, col_stride: 1 };
+            let yl = MatrixLayout { row_stride: n, col_stride: 1 };
+            assert!(fused::eligible_single::<f16>(&gemm, xl, yl));
+            let configs: Vec<(Option<&[f32]>, Option<&[f32]>, PostAct, PostBin, bool)> = vec![
+                (None, None, PostAct::None, PostBin::None, false),
+                (None, None, PostAct::HardSwish, PostBin::None, false),
+                (
+                    None,
+                    None,
+                    PostAct::HardSigmoid { alpha: 0.166667, beta: 0.5, lo: 0.0, hi: 1.0 },
+                    PostBin::None,
+                    false,
+                ),
+                (Some(&rs), Some(&sh), PostAct::HardSwish, PostBin::None, false),
+                (None, None, PostAct::None, PostBin::Add, true),
+                (None, None, PostAct::HardSwish, PostBin::Add, true),
+                (
+                    None,
+                    None,
+                    PostAct::HardSigmoid { alpha: 0.166667, beta: 0.5, lo: 0.0, hi: 1.0 },
+                    PostBin::Mul,
+                    true,
+                ),
+            ];
+            for (rsc, shc, act, bin, with_other) in configs {
+                let post = PostOp {
+                    row_scale: rsc,
+                    row_shift: shc,
+                    act,
+                    bin,
+                    other: with_other.then_some(&other[..]),
+                };
+                let mut got = vec![f16::ZERO; m * n];
+                let mut want = vec![f16::ZERO; m * n];
+                let mut scratch = DynQuantScratch::default();
+                gemm.run_with_post(&mut scratch, &x, xl, n, &mut got, yl, &post).unwrap();
+                gemm.run_with_post_legacy(&mut scratch, &x, xl, n, &mut want, yl, &post).unwrap();
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "f16 m={m} k={k} n={n} act={act:?} bin={bin:?} idx={i}: {g:?} != {w:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_chain_matches_legacy() {
+        if !cfg!(target_arch = "aarch64") {
+            return;
+        }
+        let shapes = [(13, 7, 11, 19), (48, 96, 40, 70), (160, 320, 320, 618)];
+        let rm = |cols| MatrixLayout { row_stride: cols, col_stride: 1 };
+        for (m1, k1, m2, n) in shapes {
+            let g1 = test_gemm(m1, k1, k1 + 1);
+            let g2 = test_gemm(m2, m1, m1 + 2);
+            assert!(fused::eligible_chain::<f32>(&g1, &g2, rm(n), rm(n)));
+            let x: Vec<f32> =
+                (0..k1 * n).map(|i| ((i * 53 + 7) % 201) as f32 / 40.0 - 2.5).collect();
+            let x16: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+            let other: Vec<f32> =
+                (0..m2 * n).map(|i| ((i * 29 + 5) % 97) as f32 / 50.0 - 0.8).collect();
+            let other16: Vec<f16> = other.iter().map(|&v| f16::from_f32(v)).collect();
+            let mids = [
+                PostAct::None,
+                PostAct::HardSwish,
+                PostAct::HardSigmoid { alpha: 0.166667, beta: 0.5, lo: 0.0, hi: 1.0 },
+            ];
+            for mid_act in mids {
+                for (act, bin, with_other) in [
+                    (PostAct::None, PostBin::None, false),
+                    (PostAct::HardSwish, PostBin::Add, true),
+                    (PostAct::None, PostBin::Add, true),
+                    (
+                        PostAct::HardSigmoid { alpha: 0.166667, beta: 0.5, lo: 0.0, hi: 1.0 },
+                        PostBin::Mul,
+                        true,
+                    ),
+                ] {
+                    let post = PostOp::<f32> {
+                        act,
+                        bin,
+                        other: with_other.then_some(&other[..]),
+                        ..Default::default()
+                    };
+                    let mut got = vec![0f32; m2 * n];
+                    let mut want = vec![0f32; m2 * n];
+                    let mut s1 = DynQuantScratch::default();
+                    let mut s2 = DynQuantScratch::default();
+                    g1.run_chain(
+                        &g2,
+                        &mut s1,
+                        &mut s2,
+                        &x,
+                        rm(n),
+                        n,
+                        &mut got,
+                        rm(n),
+                        mid_act,
+                        &post,
+                    )
+                    .unwrap();
+                    g1.run_chain_legacy(
+                        &g2,
+                        &mut s1,
+                        &mut s2,
+                        &x,
+                        rm(n),
+                        n,
+                        &mut want,
+                        rm(n),
+                        mid_act,
+                        &post,
+                    )
+                    .unwrap();
+                    let full_cols = n / 4 * 4;
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        let col = i % n;
+                        if col < full_cols {
+                            assert_eq!(
+                                g.to_bits(),
+                                w.to_bits(),
+                                "chain f32 m1={m1} k1={k1} m2={m2} n={n} mid={mid_act:?} act={act:?} idx={i}: {g} != {w}"
+                            );
+                        } else {
+                            assert_eq!(
+                                g.to_bits(),
+                                w.to_bits(),
+                                "chain f32 tail m1={m1} k1={k1} m2={m2} n={n} idx={i}: {g} != {w}"
+                            );
+                        }
+                    }
+                    let post16 = PostOp::<f16> {
+                        act,
+                        bin,
+                        other: with_other.then_some(&other16[..]),
+                        ..Default::default()
+                    };
+                    let mut got16 = vec![f16::ZERO; m2 * n];
+                    let mut want16 = vec![f16::ZERO; m2 * n];
+                    g1.run_chain(
+                        &g2,
+                        &mut s1,
+                        &mut s2,
+                        &x16,
+                        rm(n),
+                        n,
+                        &mut got16,
+                        rm(n),
+                        mid_act,
+                        &post16,
+                    )
+                    .unwrap();
+                    g1.run_chain_legacy(
+                        &g2,
+                        &mut s1,
+                        &mut s2,
+                        &x16,
+                        rm(n),
+                        n,
+                        &mut want16,
+                        rm(n),
+                        mid_act,
+                        &post16,
+                    )
+                    .unwrap();
+                    for (i, (g, w)) in got16.iter().zip(&want16).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            w.to_bits(),
+                            "chain f16 m1={m1} k1={k1} m2={m2} n={n} mid={mid_act:?} act={act:?} idx={i}: {g:?} != {w:?}"
+                        );
+                    }
+                }
             }
         }
     }
