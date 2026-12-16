@@ -11,8 +11,8 @@ use std::cell::RefCell;
 use tract_data::internal::*;
 
 use crate::frame::mmm::{
-    AsInputValue, FusedSpec, MMMInputFormat, MMMInputValue, MatMatMul, MmmDispatch, OutputStore,
-    PackedExoticFact, Query, ScratchSpace,
+    AsInputValue, DynKernel, FusedKerSpec, FusedSpec, MMMInputFormat, MMMInputValue, MatMatMul,
+    MmmDispatch, OutputStore, OutputStoreKer, PackedExoticFact, Query, ScratchSpace,
 };
 use crate::pack::PackedFormat;
 
@@ -83,6 +83,7 @@ pub struct WinogradF16Conv {
     ci: usize,
     co: usize,
     mmm: Box<dyn MatMatMul>,
+    kernel: Option<unsafe fn(&[FusedKerSpec<f16>]) -> isize>,
     packing: usize,
     b_format: PackedFormat,
     u: Vec<Box<dyn MMMInputValue>>,
@@ -194,6 +195,10 @@ impl WinogradF16Conv {
     ) -> TractResult<Self> {
         ensure!(kernel.len() == co * ci * 9 && bias.len() == co);
         let (mmm, packing, a_format, b_format) = Self::kernel_for((ci, co), geo.tiles())?;
+        let fast = {
+            let any: &dyn std::any::Any = &*mmm;
+            any.downcast_ref::<DynKernel<16, 8, f16>>().map(|k| k.kernel)
+        };
         let u = transform_kernel(kernel, co, ci)
             .chunks_exact(co * ci)
             .map(|u| {
@@ -208,6 +213,7 @@ impl WinogradF16Conv {
             ci,
             co,
             mmm,
+            kernel: fast,
             packing,
             b_format,
             u,
@@ -251,26 +257,33 @@ impl WinogradF16Conv {
         let v_addr = v.as_ptr() as usize;
         let m = aligned(&mut work.m, self.co * POINTS * m_point, 64);
         let m_ptr = m.as_mut_ptr();
-        // SAFETY: the scratch space is only handed to the kernel that allocated or accepted it.
-        unsafe {
-            if !work.scratch.as_deref().is_some_and(|s| self.mmm.can_use_scratch_space(s)) {
-                work.scratch = Some(self.mmm.allocate_scratch_space());
+        let fast =
+            self.kernel.filter(|_| mr == 16 && nr == 8 && self.packing == 0 && self.co % mr == 0);
+        if fast.is_none() {
+            // SAFETY: the scratch space is only handed to the kernel that allocated or accepted it.
+            unsafe {
+                if !work.scratch.as_deref().is_some_and(|s| self.mmm.can_use_scratch_space(s)) {
+                    work.scratch = Some(self.mmm.allocate_scratch_space());
+                }
             }
         }
-        let scratch = work.scratch.as_deref_mut().context("No scratch space")?;
-        let fact = PackedExoticFact {
-            format: Box::new(self.b_format.clone()),
-            mn: block_tiles.to_dim(),
-            k: self.ci,
+        let panels: Vec<Panels> = if fast.is_some() {
+            Vec::new()
+        } else {
+            let fact = PackedExoticFact {
+                format: Box::new(self.b_format.clone()),
+                mn: block_tiles.to_dim(),
+                k: self.ci,
+            };
+            (0..POINTS)
+                .map(|p| Panels {
+                    addr: v_addr + 2 * p * point,
+                    panel_bytes: 2 * panel,
+                    mn: block_tiles,
+                    fact: fact.clone(),
+                })
+                .collect()
         };
-        let panels: Vec<Panels> = (0..POINTS)
-            .map(|p| Panels {
-                addr: v_addr + 2 * p * point,
-                panel_bytes: 2 * panel,
-                mn: block_tiles,
-                fact: fact.clone(),
-            })
-            .collect();
         let row_byte_stride = (2 * POINTS * m_point) as isize;
         let store = |p: usize| OutputStore {
             // SAFETY: point `p` of the products is inside the `m` allocation.
@@ -288,29 +301,114 @@ impl WinogradF16Conv {
         for ty0 in (0..geo.tiles_h()).step_by(self.block_rows) {
             let rows = self.block_rows.min(geo.tiles_h() - ty0);
             self.input_block(input, v, &mut stage, (ty0, rows), (point, panel));
-            for p in 0..POINTS {
-                let specs = [
-                    FusedSpec::AddMatMul {
-                        a: AsInputValue::Borrowed(&*self.u[p]),
-                        b: AsInputValue::Borrowed(&panels[p]),
-                        packing: self.packing,
-                    },
-                    FusedSpec::Store(store(p)),
-                ];
-                // SAFETY: `a` is `co x ci`, `b` holds `block_tiles >= n` columns of `ci` rows,
-                // and the store covers `co x n` values of the point's slice of `m`.
+            if let Some(kernel) = fast {
+                // SAFETY: the products are co x block_tiles with co a whole number of 16-row
+                // panels and block_tiles a whole number of 8-tile panels, as in the generic path.
                 unsafe {
-                    self.mmm.run_with_scratch_space(
-                        self.co,
-                        rows * row_tiles,
-                        &mut *scratch,
-                        &specs,
+                    self.run_products_fast(
+                        kernel,
+                        m_ptr,
+                        v_addr,
+                        (rows, row_tiles),
+                        (point, panel, m_point),
                     )?
                 };
+            } else {
+                let scratch = work.scratch.as_deref_mut().context("No scratch space")?;
+                for p in 0..POINTS {
+                    let specs = [
+                        FusedSpec::AddMatMul {
+                            a: AsInputValue::Borrowed(&*self.u[p]),
+                            b: AsInputValue::Borrowed(&panels[p]),
+                            packing: self.packing,
+                        },
+                        FusedSpec::Store(store(p)),
+                    ];
+                    // SAFETY: `a` is `co x ci`, `b` holds `block_tiles >= n` columns of `ci`
+                    // rows, and the store covers `co x n` values of the point's slice of `m`.
+                    unsafe {
+                        self.mmm.run_with_scratch_space(
+                            self.co,
+                            rows * row_tiles,
+                            &mut *scratch,
+                            &specs,
+                        )?
+                    };
+                }
             }
             // SAFETY: the kernels are done with `m`, which only this thread holds.
             let m = unsafe { std::slice::from_raw_parts(m_ptr, self.co * POINTS * m_point) };
             self.output_block(m, m_point, &mut stage, (ty0, rows), output);
+        }
+        Ok(())
+    }
+
+    /// Runs the 16 point products with the selected kernel's entry point directly: `co` is a
+    /// whole number of 16-row panels and the block a whole number of 8-tile panels, so every
+    /// tile is a full tile and only the panel pointers move between kernel calls.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_products_fast(
+        &self,
+        kernel: unsafe fn(&[FusedKerSpec<f16>]) -> isize,
+        m_ptr: *mut f16,
+        v_addr: usize,
+        (rows, row_tiles): (usize, usize),
+        (point, panel, m_point): (usize, usize, usize),
+    ) -> TractResult<()> {
+        let mr = self.mmm.mr();
+        let nr = self.mmm.nr();
+        let block_tiles = rows * row_tiles;
+        debug_assert!(block_tiles % nr == 0);
+        let down_panels = self.co / mr;
+        let right_panels = block_tiles / nr;
+        let row_byte_stride = (2 * POINTS * m_point) as isize;
+        let panel_bytes = 2 * panel;
+        let item_size = crate::frame::mmm::ker_item_size(f16::datum_type());
+        let mut specs = [
+            FusedKerSpec::Clear,
+            FusedKerSpec::AddMatMul {
+                k: self.ci,
+                pa: std::ptr::null(),
+                pb: std::ptr::null(),
+                packing: self.packing,
+            },
+            FusedKerSpec::Store(OutputStoreKer {
+                ptr: std::ptr::null_mut(),
+                row_byte_stride,
+                col_byte_stride: 2,
+                item_size,
+            }),
+            FusedKerSpec::Done,
+        ];
+        for p in 0..POINTS {
+            let b_base = (v_addr + 2 * p * point) as *const u8;
+            // SAFETY: point `p` of the products is inside the `m` allocation.
+            let c_base = unsafe { m_ptr.add(p * m_point) } as *mut u8;
+            for down in 0..down_panels {
+                let pa = self.u[p].panel_bytes(down, None)?;
+                let down_offset = row_byte_stride * (mr * down) as isize;
+                for right in 0..right_panels {
+                    // SAFETY: `right` is inside the block's B panels, and the store lies inside
+                    // the point's slice of `m`.
+                    let (pb, ptr) = unsafe {
+                        (
+                            b_base.add(right * panel_bytes),
+                            c_base.offset(down_offset + (2 * nr * right) as isize),
+                        )
+                    };
+                    specs[1] =
+                        FusedKerSpec::AddMatMul { k: self.ci, pa, pb, packing: self.packing };
+                    specs[2] = FusedKerSpec::Store(OutputStoreKer {
+                        ptr,
+                        row_byte_stride,
+                        col_byte_stride: 2,
+                        item_size,
+                    });
+                    // SAFETY: the spec list has the layout the selected kernel expects.
+                    let err = unsafe { kernel(&specs) };
+                    ensure!(err == 0, "Kernel {} returned error {err}", self.mmm.name());
+                }
+            }
         }
         Ok(())
     }
@@ -449,6 +547,11 @@ unsafe fn input_transform_8(
     dst: *mut f16,
     point_stride_bytes: usize,
 ) {
+    let step = point_stride_bytes / 2;
+    let d0 = dst;
+    let d1 = unsafe { dst.add(step) };
+    let d2 = unsafe { dst.add(2 * step) };
+    let d3 = unsafe { dst.add(3 * step) };
     unsafe {
         std::arch::asm!(
             "ld2 {{v0.8h, v1.8h}}, [{w}]",
@@ -498,27 +601,30 @@ unsafe fn input_transform_8(
             "fadd v7.8h, v23.8h, v27.8h",
             "fsub v11.8h, v27.8h, v23.8h",
             "fsub v15.8h, v23.8h, v31.8h",
-            "st1 {{v0.8h}}, [{d}], {ps}",
-            "st1 {{v1.8h}}, [{d}], {ps}",
-            "st1 {{v2.8h}}, [{d}], {ps}",
-            "st1 {{v3.8h}}, [{d}], {ps}",
-            "st1 {{v4.8h}}, [{d}], {ps}",
-            "st1 {{v5.8h}}, [{d}], {ps}",
-            "st1 {{v6.8h}}, [{d}], {ps}",
-            "st1 {{v7.8h}}, [{d}], {ps}",
-            "st1 {{v8.8h}}, [{d}], {ps}",
-            "st1 {{v9.8h}}, [{d}], {ps}",
-            "st1 {{v10.8h}}, [{d}], {ps}",
-            "st1 {{v11.8h}}, [{d}], {ps}",
-            "st1 {{v12.8h}}, [{d}], {ps}",
-            "st1 {{v13.8h}}, [{d}], {ps}",
-            "st1 {{v14.8h}}, [{d}], {ps}",
-            "st1 {{v15.8h}}, [{d}]",
+            "st1 {{v0.8h}}, [{d0}], {ps4}",
+            "st1 {{v1.8h}}, [{d1}], {ps4}",
+            "st1 {{v2.8h}}, [{d2}], {ps4}",
+            "st1 {{v3.8h}}, [{d3}], {ps4}",
+            "st1 {{v4.8h}}, [{d0}], {ps4}",
+            "st1 {{v5.8h}}, [{d1}], {ps4}",
+            "st1 {{v6.8h}}, [{d2}], {ps4}",
+            "st1 {{v7.8h}}, [{d3}], {ps4}",
+            "st1 {{v8.8h}}, [{d0}], {ps4}",
+            "st1 {{v9.8h}}, [{d1}], {ps4}",
+            "st1 {{v10.8h}}, [{d2}], {ps4}",
+            "st1 {{v11.8h}}, [{d3}], {ps4}",
+            "st1 {{v12.8h}}, [{d0}]",
+            "st1 {{v13.8h}}, [{d1}]",
+            "st1 {{v14.8h}}, [{d2}]",
+            "st1 {{v15.8h}}, [{d3}]",
             w = inout(reg) window => _,
             t = out(reg) _,
-            d = inout(reg) dst => _,
+            d0 = inout(reg) d0 => _,
+            d1 = inout(reg) d1 => _,
+            d2 = inout(reg) d2 => _,
+            d3 = inout(reg) d3 => _,
             rs = in(reg) row_stride_bytes,
-            ps = in(reg) point_stride_bytes,
+            ps4 = in(reg) 4 * point_stride_bytes,
             out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
             out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _,
             out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _,
@@ -541,24 +647,29 @@ unsafe fn output_transform_8(
     row0: *mut f16,
     row1: *mut f16,
 ) {
+    let step = point_stride_bytes / 2;
+    let s0 = src;
+    let s1 = unsafe { src.add(step) };
+    let s2 = unsafe { src.add(2 * step) };
+    let s3 = unsafe { src.add(3 * step) };
     unsafe {
         std::arch::asm!(
-            "ld1 {{v0.8h}}, [{s}], {ps}",
-            "ld1 {{v1.8h}}, [{s}], {ps}",
-            "ld1 {{v2.8h}}, [{s}], {ps}",
-            "ld1 {{v3.8h}}, [{s}], {ps}",
-            "ld1 {{v4.8h}}, [{s}], {ps}",
-            "ld1 {{v5.8h}}, [{s}], {ps}",
-            "ld1 {{v6.8h}}, [{s}], {ps}",
-            "ld1 {{v7.8h}}, [{s}], {ps}",
-            "ld1 {{v8.8h}}, [{s}], {ps}",
-            "ld1 {{v9.8h}}, [{s}], {ps}",
-            "ld1 {{v10.8h}}, [{s}], {ps}",
-            "ld1 {{v11.8h}}, [{s}], {ps}",
-            "ld1 {{v12.8h}}, [{s}], {ps}",
-            "ld1 {{v13.8h}}, [{s}], {ps}",
-            "ld1 {{v14.8h}}, [{s}], {ps}",
-            "ld1 {{v15.8h}}, [{s}]",
+            "ld1 {{v0.8h}}, [{s0}], {ps4}",
+            "ld1 {{v1.8h}}, [{s1}], {ps4}",
+            "ld1 {{v2.8h}}, [{s2}], {ps4}",
+            "ld1 {{v3.8h}}, [{s3}], {ps4}",
+            "ld1 {{v4.8h}}, [{s0}], {ps4}",
+            "ld1 {{v5.8h}}, [{s1}], {ps4}",
+            "ld1 {{v6.8h}}, [{s2}], {ps4}",
+            "ld1 {{v7.8h}}, [{s3}], {ps4}",
+            "ld1 {{v8.8h}}, [{s0}], {ps4}",
+            "ld1 {{v9.8h}}, [{s1}], {ps4}",
+            "ld1 {{v10.8h}}, [{s2}], {ps4}",
+            "ld1 {{v11.8h}}, [{s3}], {ps4}",
+            "ld1 {{v12.8h}}, [{s0}]",
+            "ld1 {{v13.8h}}, [{s1}]",
+            "ld1 {{v14.8h}}, [{s2}]",
+            "ld1 {{v15.8h}}, [{s3}]",
             "dup v31.8h, {b:w}",
             "fadd v16.8h, v0.8h, v4.8h",
             "fadd v17.8h, v1.8h, v5.8h",
@@ -594,8 +705,11 @@ unsafe fn output_transform_8(
             "zip2 v3.8h, v26.8h, v27.8h",
             "st1 {{v0.8h, v1.8h}}, [{r0}]",
             "st1 {{v2.8h, v3.8h}}, [{r1}]",
-            s = inout(reg) src => _,
-            ps = in(reg) point_stride_bytes,
+            s0 = inout(reg) s0 => _,
+            s1 = inout(reg) s1 => _,
+            s2 = inout(reg) s2 => _,
+            s3 = inout(reg) s3 => _,
+            ps4 = in(reg) 4 * point_stride_bytes,
             b = in(reg) bias.to_bits() as u32,
             r0 = in(reg) row0,
             r1 = in(reg) row1,
