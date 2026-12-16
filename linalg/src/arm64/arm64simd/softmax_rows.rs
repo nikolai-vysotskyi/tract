@@ -3,10 +3,104 @@
 /// path, summed in its order, then a multiply by `1 / sum`; a row holding a NaN comes out all
 /// NaN, as through the per-row kernels. Rows go in pairs so two exp chains overlap.
 #[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn simplex_exp_ps(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    unsafe {
+        use std::arch::aarch64::*;
+        let kf = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.442_695_04)));
+        let mut rr = vfmsq_f32(x, kf, vdupq_n_f32(0.693_145_75));
+        rr = vfmsq_f32(rr, kf, vdupq_n_f32(1.428_606_8e-6));
+        let mut q = vdupq_n_f32(8.297653546e-03);
+        q = vfmaq_f32(vdupq_n_f32(4.191538191e-02), q, rr);
+        q = vfmaq_f32(vdupq_n_f32(1.666757475e-01), q, rr);
+        q = vfmaq_f32(vdupq_n_f32(4.999889485e-01), q, rr);
+        q = vfmaq_f32(vdupq_n_f32(9.999996920e-01), q, rr);
+        q = vfmaq_f32(vdupq_n_f32(1.000000072e+00), q, rr);
+        let k = vcvtq_s32_f32(kf);
+        let biased =
+            vmaxq_s32(vminq_s32(vaddq_s32(k, vdupq_n_s32(127)), vdupq_n_s32(254)), vdupq_n_s32(1));
+        let scale = vreinterpretq_f32_s32(vshlq_n_s32(biased, 23));
+        let out = vorrq_u32(vcltq_f32(x, vdupq_n_f32(-103.0)), vcgtq_f32(x, vdupq_n_f32(0.0)));
+        vbslq_f32(out, vdupq_n_f32(0.0), vmulq_f32(q, scale))
+    }
+}
+
+/// Rows whose length is not a multiple of four. This reproduces the per-row
+/// `ReduceMax` + `Softmax2` + `MulByScalar` sequence bit for bit: the map-reduce
+/// aligns each row pointer to sixteen bytes, runs the four-wide exponential on
+/// a padded temporary for the prefix and remainder, accumulates the four lanes
+/// of the aligned middle in one vector and adds the prefix, middle and remainder
+/// sums in that order. Only the dispatch overhead and the repeated setup of the
+/// per-row kernels are removed.
+#[cfg(target_arch = "aarch64")]
+unsafe fn softmax_rows_odd_f32(buf: &mut [f32], row_len: usize) {
+    use std::arch::aarch64::*;
+    let num_rows = buf.len() / row_len;
+    for row_idx in 0..num_rows {
+        let row = unsafe {
+            std::slice::from_raw_parts_mut(buf.as_mut_ptr().add(row_idx * row_len), row_len)
+        };
+        let p = row.as_mut_ptr();
+        let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut i = 0;
+        while i + 4 <= row_len {
+            vmax = vmaxq_f32(vmax, vld1q_f32(p.add(i)));
+            i += 4;
+        }
+        if i < row_len {
+            let mut t = [f32::NEG_INFINITY; 4];
+            std::ptr::copy_nonoverlapping(p.add(i), t.as_mut_ptr(), row_len - i);
+            vmax = vmaxq_f32(vmax, vld1q_f32(t.as_ptr()));
+        }
+        let m = vdupq_n_f32(vmaxvq_f32(vmax));
+        let prefix_len = p.align_offset(16).min(row_len);
+        let aligned_len = (row_len - prefix_len) / 4 * 4;
+        let rem = row_len - prefix_len - aligned_len;
+        let mut red = 0.0f32;
+        if prefix_len > 0 {
+            let mut t = [f32::NEG_INFINITY; 4];
+            std::ptr::copy_nonoverlapping(p, t.as_mut_ptr(), prefix_len);
+            let y = simplex_exp_ps(vsubq_f32(vld1q_f32(t.as_ptr()), m));
+            vst1q_f32(t.as_mut_ptr(), y);
+            std::ptr::copy_nonoverlapping(t.as_ptr(), p, prefix_len);
+            red += vaddvq_f32(y);
+        }
+        if aligned_len > 0 {
+            let mut vsum = vdupq_n_f32(0.0);
+            let mut i = prefix_len;
+            while i < prefix_len + aligned_len {
+                let y = simplex_exp_ps(vsubq_f32(vld1q_f32(p.add(i)), m));
+                vst1q_f32(p.add(i), y);
+                vsum = vaddq_f32(vsum, y);
+                i += 4;
+            }
+            red += vaddvq_f32(vsum);
+        }
+        if rem > 0 {
+            let base = prefix_len + aligned_len;
+            let mut t = [f32::NEG_INFINITY; 4];
+            std::ptr::copy_nonoverlapping(p.add(base), t.as_mut_ptr(), rem);
+            let y = simplex_exp_ps(vsubq_f32(vld1q_f32(t.as_ptr()), m));
+            vst1q_f32(t.as_mut_ptr(), y);
+            std::ptr::copy_nonoverlapping(t.as_ptr(), p.add(base), rem);
+            red += vaddvq_f32(y);
+        }
+        let rs = red.recip();
+        for v in row.iter_mut() {
+            *v *= rs;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 pub fn softmax_rows_f32(buf: &mut [f32], row_len: usize) {
     use crate::generic::reduce::softmax_l2::accurate_exp_f32;
     use std::arch::aarch64::*;
     debug_assert!(row_len > 0);
+    if row_len % 4 != 0 {
+        unsafe { softmax_rows_odd_f32(buf, row_len) };
+        return;
+    }
     let body = row_len & !3;
     let tail = row_len - body;
 
@@ -249,7 +343,7 @@ mod tests {
 
     #[test]
     fn odd_row_lengths_match_the_per_row_kernels() {
-        for row_len in [1usize, 2, 3, 5, 6, 7, 13, 17, 63, 1081] {
+        for row_len in [1usize, 2, 3, 5, 6, 7, 13, 17, 57, 63, 519, 1081] {
             for rows in [1usize, 2, 3, 5] {
                 let base: Vec<f32> =
                     (0..rows * row_len).map(|i| ((i as f32) * 0.37).sin() * 6.0).collect();
@@ -257,12 +351,7 @@ mod tests {
                 per_row(&mut want, row_len);
                 let mut got = base.clone();
                 softmax_rows_f32(&mut got, row_len);
-                for (g, w) in got.iter().zip(&want) {
-                    assert!(
-                        (g - w).abs() <= 1e-6 * w.abs().max(1.0),
-                        "rows={rows} row_len={row_len}: {g} vs {w}"
-                    );
-                }
+                assert_eq!(bits(&got), bits(&want), "rows={rows} row_len={row_len}");
             }
         }
     }
