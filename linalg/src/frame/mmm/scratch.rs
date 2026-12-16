@@ -89,7 +89,7 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
     /// the cost of re-streaming B per A panel.
     pub(super) extracts_a: bool,
     /// One product plus one store (and per-row/per-col extras): valid tiles write their specs directly.
-    simple: Option<SimpleTile>,
+    simple: Option<SimpleTile<TI>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,9 +122,24 @@ struct SimpleExtra {
 const SIMPLE_EXTRAS: usize = 4;
 
 #[derive(Debug)]
-struct SimpleTile {
+struct SimpleScalar<TI: LADatum> {
+    ker_spec: usize,
+    op: BinOp,
+    value: TI,
+}
+
+#[derive(Debug)]
+struct SimpleUnicast {
+    ker_spec: usize,
+    store: OutputStore,
+}
+
+#[derive(Debug)]
+struct SimpleTile<TI: LADatum> {
     add: SimpleAdd,
     extras: [Option<SimpleExtra>; SIMPLE_EXTRAS],
+    scalar: Option<SimpleScalar<TI>>,
+    unicast: Option<SimpleUnicast>,
     store_ker_spec: usize,
     store: OutputStore,
 }
@@ -360,6 +375,8 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             let mut store = None;
             let mut extras: [Option<SimpleExtra>; SIMPLE_EXTRAS] = [None; SIMPLE_EXTRAS];
             let mut nextra = 0;
+            let mut scalar: Option<SimpleScalar<TI>> = None;
+            let mut unicast: Option<SimpleUnicast> = None;
             let mut ok = true;
             for ld in &self.loc_dependent {
                 if let Some(s) = ld.store {
@@ -434,13 +451,32 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         });
                         nextra += 1;
                     }
+                    FS::BinScalar(t, op) => {
+                        if scalar.is_some() {
+                            ok = false;
+                            continue;
+                        }
+                        scalar = Some(SimpleScalar {
+                            ker_spec: ld.ker_spec,
+                            op: *op,
+                            value: *t.try_as_plain_ram()?.to_scalar()?,
+                        });
+                    }
+                    FS::AddUnicast(s) => {
+                        if unicast.is_some() {
+                            ok = false;
+                            continue;
+                        }
+                        unicast = Some(SimpleUnicast { ker_spec: ld.ker_spec, store: *s });
+                    }
                     _ => ok = false,
                 }
             }
             if ok {
                 if let (Some(add), Some(store_ker_spec), Some(store)) = (add, store_ker_spec, store)
                 {
-                    self.simple = Some(SimpleTile { add, extras, store_ker_spec, store });
+                    self.simple =
+                        Some(SimpleTile { add, extras, scalar, unicast, store_ker_spec, store });
                 }
             }
         }
@@ -612,6 +648,21 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     if let Some(extra) = extra {
                         *dst.get_unchecked_mut(extra.ker_spec) = extra_specs[slot];
                     }
+                }
+                if let Some(sc) = &p.scalar {
+                    *dst.get_unchecked_mut(sc.ker_spec) = match sc.op {
+                        BinOp::Min => FKS::ScalarMin(sc.value),
+                        BinOp::Max => FKS::ScalarMax(sc.value),
+                        BinOp::Add => FKS::ScalarAdd(sc.value),
+                        BinOp::Mul => FKS::ScalarMul(sc.value),
+                        BinOp::Sub => FKS::ScalarSub(sc.value),
+                        BinOp::SubF => FKS::ScalarSubF(sc.value),
+                        BinOp::Div | BinOp::DivF => std::hint::unreachable_unchecked(),
+                    };
+                }
+                if let Some(uc) = &p.unicast {
+                    *dst.get_unchecked_mut(uc.ker_spec) =
+                        FKS::AddUnicast(uc.store.tile_c(down, right));
                 }
                 *dst.get_unchecked_mut(p.store_ker_spec) = FKS::Store(store);
                 return Ok(());
