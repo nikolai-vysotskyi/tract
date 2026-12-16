@@ -98,8 +98,11 @@ def consumers(nodes):
     return c
 
 
-def pass_fold_affine(nodes, init, shapes):
-    """Fold Mul(x, scale[C,1]) + Add(., bias[C,1]) after a Conv into the Conv weight/bias."""
+def pass_fold_affine(nodes, init, shapes, only=None, scalar=False):
+    """Fold Mul(x, scale[C,1]) + Add(., bias[C,1]) after a Conv into the Conv weight/bias.
+
+    only: optional set of Conv node names to fold (None = all).
+    scalar: also fold scalar Mul+Add (SE hard-sigmoid scale/bias) into the Conv."""
     changed = 0
     while True:
         prod = {}
@@ -149,6 +152,8 @@ def pass_fold_affine(nodes, init, shapes):
                 break
             if pnode is None or pnode.input[1] not in init:
                 continue
+            if only is not None and pnode.name not in only:
+                continue
             w = init[pnode.input[1]]
             c = init[cname]
             bias = init[bname]
@@ -156,18 +161,31 @@ def pass_fold_affine(nodes, init, shapes):
             xs = shapes.get(x)
             if xs is None or len(xs) < 3 or xs[1] != C:
                 continue
-            if not broadcast_channel_ok(c.shape, xs, 1) or not broadcast_channel_ok(bias.shape, xs, 1):
-                continue
-            if np.prod([d for d in c.shape if d != 1]) != C or np.prod([d for d in bias.shape if d != 1]) != C:
-                continue
-            cf = c.reshape([C] + [1] * (w.ndim - 1)).astype(np.float32)
-            bf = bias.reshape([C]).astype(np.float32)
-            w2 = (w.astype(np.float32) * cf).astype(np.float32)
-            if len(pnode.input) > 2 and pnode.input[2] in init:
-                b0 = init[pnode.input[2]].astype(np.float32).reshape([C])
+            is_scalar = (c.size == 1 and bias.size == 1)
+            if is_scalar:
+                if not scalar:
+                    continue
+                cf = c.reshape([1] * w.ndim).astype(np.float32)
+                bf = bias.reshape([1]).astype(np.float32)
+                w2 = (w.astype(np.float32) * cf).astype(np.float32)
+                if len(pnode.input) > 2 and pnode.input[2] in init:
+                    b0 = init[pnode.input[2]].astype(np.float32).reshape([C])
+                else:
+                    b0 = np.zeros(C, np.float32)
+                b2 = (b0 * cf.reshape([1]) + bias.reshape([1]).astype(np.float32)).astype(np.float32)
             else:
-                b0 = np.zeros(C, np.float32)
-            b2 = (b0 * bf + bias.reshape([C]).astype(np.float32)).astype(np.float32)
+                if not broadcast_channel_ok(c.shape, xs, 1) or not broadcast_channel_ok(bias.shape, xs, 1):
+                    continue
+                if np.prod([d for d in c.shape if d != 1]) != C or np.prod([d for d in bias.shape if d != 1]) != C:
+                    continue
+                cf = c.reshape([C] + [1] * (w.ndim - 1)).astype(np.float32)
+                bf = bias.reshape([C]).astype(np.float32)
+                w2 = (w.astype(np.float32) * cf).astype(np.float32)
+                if len(pnode.input) > 2 and pnode.input[2] in init:
+                    b0 = init[pnode.input[2]].astype(np.float32).reshape([C])
+                else:
+                    b0 = np.zeros(C, np.float32)
+                b2 = (b0 * cf.reshape([C]) + bias.reshape([C]).astype(np.float32)).astype(np.float32)
             wn, bn = pnode.output[0] + '_foldw', pnode.output[0] + '_foldb'
             init[wn] = w2
             init[bn] = b2
@@ -282,6 +300,75 @@ def pass_pool2conv(nodes, init, shapes):
     return changed
 
 
+def pass_resize2conv(nodes, init, shapes):
+    """Resize linear half_pixel scales [1,1,0.5,1] on [N,C,H,W] with even H -> grouped Conv 2x1 stride (2,1) weights 0.5.
+
+    With half_pixel and scale 0.5 on H, output row i samples input at 2*i+0.5, i.e. the mean of rows 2*i and 2*i+1.
+    """
+    changed = 0
+    for i, n in enumerate(nodes):
+        if n.op_type != 'Resize':
+            continue
+        if attr(n, 'mode') not in (b'linear', 'linear', None):
+            continue
+        ctm = attr(n, 'coordinate_transformation_mode')
+        if ctm not in (b'half_pixel', 'half_pixel', None):
+            continue
+        # scales are either input 2 (X, roi, scales, ...) or input 3 (X, roi, scales)
+        sc = None
+        for idx in (2, 3):
+            if len(n.input) > idx and n.input[idx] in init:
+                sc = init[n.input[idx]].astype(np.float32).reshape(-1)
+                break
+        if sc is None or len(sc) != 4:
+            continue
+        if not (abs(sc[0] - 1) < 1e-6 and abs(sc[1] - 1) < 1e-6 and abs(sc[2] - 0.5) < 1e-6 and abs(sc[3] - 1) < 1e-6):
+            continue
+        xs = shapes.get(n.input[0])
+        if xs is None or len(xs) != 4 or xs[1] is None or xs[2] is None or xs[2] % 2:
+            continue
+        C = xs[1]
+        wname = n.output[0] + '_r2w'
+        init[wname] = np.full((C, 1, 2, 1), 0.5, np.float32)
+        nn = h.make_node('Conv', [n.input[0], wname], list(n.output), name='r2c_' + n.output[0],
+                         group=C, kernel_shape=[2, 1], strides=[2, 1], pads=[0, 0, 0, 0], dilations=[1, 1])
+        nodes[i] = nn
+        changed += 1
+    return changed
+
+
+def pass_drop_identity_shapes(nodes, init):
+    """Drop Squeeze(axes) + Unsqueeze(axes) pairs around a rank-4 tensor (H=1 view round trip)."""
+    changed = 0
+    while True:
+        cons = consumers(nodes)
+        prod = {}
+        for n in nodes:
+            for t in n.output:
+                prod[t] = n
+        found = False
+        for i, sq in enumerate(nodes):
+            if sq.op_type != 'Squeeze' or len(cons.get(sq.output[0], [])) != 1:
+                continue
+            us = nodes[cons[sq.output[0]][0]]
+            if us.op_type != 'Unsqueeze' or sq.input[0] not in prod:
+                continue
+            ax_s = init.get(sq.input[1]) if len(sq.input) > 1 else None
+            ax_u = init.get(us.input[1]) if len(us.input) > 1 else None
+            if ax_s is None or ax_u is None or not np.array_equal(ax_s, ax_u):
+                continue
+            out = us.output[0]
+            for n in nodes:
+                n.input[:] = [sq.input[0] if x == out else x for x in n.input]
+            nodes[:] = [n for n in nodes if n is not sq and n is not us]
+            changed += 1
+            found = True
+            break
+        if not found:
+            break
+    return changed
+
+
 def pass_gap_split(nodes, shapes):
     """GlobalAveragePool [N,C,H,W] -> ReduceMean(axes=[3]) -> ReduceMean(axes=[2]) (contiguous-width pass first)."""
     changed = 0
@@ -390,8 +477,9 @@ def build(args):
     shapes = shape_map(m)
     nodes = list(g.node)
     log = []
-    if args.fold_affine:
-        n = pass_fold_affine(nodes, init, shapes)
+    if args.fold_affine or args.fold_scalar:
+        only = set(args.fold_convs.split(',')) if args.fold_convs else None
+        n = pass_fold_affine(nodes, init, shapes, only=only, scalar=args.fold_scalar)
         log.append(f'fold_affine {n}')
         # refresh shapes for later passes (names preserved)
     if args.hardswish:
@@ -400,9 +488,15 @@ def build(args):
     if args.pool2conv:
         n = pass_pool2conv(nodes, init, shapes)
         log.append(f'pool2conv {n}')
+    if args.resize2conv:
+        n = pass_resize2conv(nodes, init, shapes)
+        log.append(f'resize2conv {n}')
     if args.gap_split:
         n = pass_gap_split(nodes, shapes)
         log.append(f'gap_split {n}')
+    if args.drop_identity_shapes:
+        n = pass_drop_identity_shapes(nodes, init)
+        log.append(f'drop_identity_shapes {n}')
     if args.head == 'rowmajor':
         ok, _ = pass_head_rowmajor(nodes)
         log.append(f'head_rowmajor {ok}')
@@ -500,9 +594,13 @@ if __name__ == '__main__':
     ap.add_argument('src')
     ap.add_argument('dst')
     ap.add_argument('--fold-affine', action='store_true')
+    ap.add_argument('--fold-convs', default='', help='comma separated Conv names to fold (default all)')
+    ap.add_argument('--fold-scalar', action='store_true', help='also fold scalar Mul+Add (SE hard-sigmoid) into Conv')
     ap.add_argument('--hardswish', action='store_true')
     ap.add_argument('--pool2conv', action='store_true')
+    ap.add_argument('--resize2conv', action='store_true', help='Resize linear half_pixel x0.5 on H -> grouped Conv 2x1')
     ap.add_argument('--gap-split', action='store_true')
+    ap.add_argument('--drop-identity-shapes', action='store_true', help='drop Squeeze+Unsqueeze identity pairs')
     ap.add_argument('--head', choices=['orig', 'rowmajor'], default='orig')
     ap.add_argument('--float-convs', default='', help='comma separated Conv/MatMul node names or output tensors to leave float')
     ap.add_argument('--no-quant', action='store_true')
