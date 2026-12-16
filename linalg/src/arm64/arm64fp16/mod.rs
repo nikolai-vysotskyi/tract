@@ -7,6 +7,7 @@ mod hardswish;
 mod leaky_relu;
 mod max;
 pub mod panel_extract;
+pub(crate) mod resample;
 mod sum;
 mod unicast;
 pub use by_scalar::*;
