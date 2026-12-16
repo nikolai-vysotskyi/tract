@@ -762,12 +762,14 @@ impl Conv {
     }
 
     /// Whether this convolution becomes a [`super::DirectSpatialConv`] on this host: group-1 f32
-    /// NCHW over two spatial axes, at least two kernel taps, at most `MAX_DIRECT_SPATIAL_K` inputs
-    /// per output point, a stride along W of at most `MAX_DIRECT_SPATIAL_W_STRIDE`, the kernels it
-    /// needs, and an output row of at least `MIN_DIRECT_SPATIAL_W` points.
+    /// or f16 NCHW over two spatial axes, at least two kernel taps, at most `MAX_DIRECT_SPATIAL_K`
+    /// inputs per output point, a stride along W of at most `MAX_DIRECT_SPATIAL_W_STRIDE`, the
+    /// kernels it needs, and an output row of at least `MIN_DIRECT_SPATIAL_W` points.
     fn can_direct_spatial(&self, input_fact: &TypedFact) -> bool {
+        let is_f32 = input_fact.datum_type == f32::datum_type();
+        let is_f16 = input_fact.datum_type == f16::datum_type();
         if self.quantized
-            || input_fact.datum_type != f32::datum_type()
+            || !(is_f32 || is_f16)
             || self.pool_spec.data_format != crate::ops::nn::DataFormat::NCHW
             || self.group != 1
             || self.pool_spec.rank() != 2
@@ -782,9 +784,15 @@ impl Conv {
         {
             return false;
         }
-        if tract_linalg::routines::conv_w4_f32().is_none()
-            || (!self.output_channels().is_multiple_of(4)
-                && tract_linalg::routines::depthwise_w_f32().is_none())
+        if is_f32 {
+            if tract_linalg::routines::conv_w4_f32().is_none()
+                || (!self.output_channels().is_multiple_of(4)
+                    && tract_linalg::routines::depthwise_w_f32().is_none())
+            {
+                return false;
+            }
+        } else if !self.output_channels().is_multiple_of(4)
+            || tract_linalg::routines::conv_w4_f16().is_none()
         {
             return false;
         }
