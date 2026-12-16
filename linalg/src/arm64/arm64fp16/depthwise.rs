@@ -278,30 +278,62 @@ unsafe fn rows_groups<const KH: usize, const KW: usize>(
     out_stride: isize,
 ) {
     unsafe {
+        use std::arch::aarch64::*;
+        let mut w = [vdupq_n_u16(bias.to_bits()); 25];
+        for ky in 0..KH {
+            for dx in 0..KW {
+                w[ky * KW + dx] = vld1q_dup_u16(taps.as_ptr().add(ky * KW + dx) as *const u16);
+            }
+        }
+        let biasv = vdupq_n_u16(bias.to_bits());
         let mut y = 0isize;
         let rows = rows as isize;
         while y + 4 <= rows {
-            rows_columns::<4, KH, KW>(
-                input.offset(y * in_stride),
-                output.offset(y * out_stride),
-                taps,
-                bias,
-                width,
-                in_stride,
-                out_stride,
-            );
+            match (KH, KW) {
+                (3, 3) => rows_columns_3x3_r4(
+                    input.offset(y * in_stride),
+                    output.offset(y * out_stride),
+                    &w,
+                    biasv,
+                    width,
+                    in_stride,
+                    out_stride,
+                ),
+                (5, 5) => rows_columns_5x5_r4(
+                    input.offset(y * in_stride),
+                    output.offset(y * out_stride),
+                    &w,
+                    biasv,
+                    width,
+                    in_stride,
+                    out_stride,
+                ),
+                _ => unreachable!(),
+            }
             y += 4;
         }
         if y + 2 <= rows {
-            rows_columns::<2, KH, KW>(
-                input.offset(y * in_stride),
-                output.offset(y * out_stride),
-                taps,
-                bias,
-                width,
-                in_stride,
-                out_stride,
-            );
+            match (KH, KW) {
+                (3, 3) => rows_columns_3x3_r2(
+                    input.offset(y * in_stride),
+                    output.offset(y * out_stride),
+                    &w,
+                    biasv,
+                    width,
+                    in_stride,
+                    out_stride,
+                ),
+                (5, 5) => rows_columns_5x5_r2(
+                    input.offset(y * in_stride),
+                    output.offset(y * out_stride),
+                    &w,
+                    biasv,
+                    width,
+                    in_stride,
+                    out_stride,
+                ),
+                _ => unreachable!(),
+            }
             y += 2;
         }
         if y < rows {
@@ -315,6 +347,314 @@ unsafe fn rows_groups<const KH: usize, const KW: usize>(
                 out_stride,
             );
         }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_columns_5x5_r4(
+    input: *const f16,
+    output: *mut f16,
+    w: &[std::arch::aarch64::uint16x8_t; 25],
+    biasv: std::arch::aarch64::uint16x8_t,
+    width: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        let mut x = 0usize;
+        loop {
+            rows_pass_5x5_r4(input, output, w, biasv, x, in_stride, out_stride);
+            if x + 8 >= width {
+                break;
+            }
+            x = (x + 8).min(width - 8);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_pass_5x5_r4(
+    input: *const f16,
+    output: *mut f16,
+    w: &[std::arch::aarch64::uint16x8_t; 25],
+    biasv: std::arch::aarch64::uint16x8_t,
+    x: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut a0 = biasv;
+        let mut a1 = biasv;
+        let mut a2 = biasv;
+        let mut a3 = biasv;
+        macro_rules! row5 {
+            ($p:expr, $w:expr, $($acc:ident : $ky:expr),+) => {{
+                let v = vld1q_u16($p.add(0) as *const u16);
+                $( $acc = fma($acc, v, $w[$ky * 5 + 0]); )+
+                let v = vld1q_u16($p.add(1) as *const u16);
+                $( $acc = fma($acc, v, $w[$ky * 5 + 1]); )+
+                let v = vld1q_u16($p.add(2) as *const u16);
+                $( $acc = fma($acc, v, $w[$ky * 5 + 2]); )+
+                let v = vld1q_u16($p.add(3) as *const u16);
+                $( $acc = fma($acc, v, $w[$ky * 5 + 3]); )+
+                let v = vld1q_u16($p.add(4) as *const u16);
+                $( $acc = fma($acc, v, $w[$ky * 5 + 4]); )+
+            }};
+        }
+        let p0 = input.add(x);
+        let p1 = input.offset(in_stride).add(x);
+        let p2 = input.offset(2 * in_stride).add(x);
+        let p3 = input.offset(3 * in_stride).add(x);
+        let p4 = input.offset(4 * in_stride).add(x);
+        let p5 = input.offset(5 * in_stride).add(x);
+        let p6 = input.offset(6 * in_stride).add(x);
+        let p7 = input.offset(7 * in_stride).add(x);
+        row5!(p0, w, a0: 0);
+        row5!(p1, w, a0: 1, a1: 0);
+        row5!(p2, w, a0: 2, a1: 1, a2: 0);
+        row5!(p3, w, a0: 3, a1: 2, a2: 1, a3: 0);
+        row5!(p4, w, a0: 4, a1: 3, a2: 2, a3: 1);
+        row5!(p5, w, a1: 4, a2: 3, a3: 2);
+        row5!(p6, w, a2: 4, a3: 3);
+        row5!(p7, w, a3: 4);
+        vst1q_u16(output.add(x) as *mut u16, a0);
+        vst1q_u16(output.offset(out_stride).add(x) as *mut u16, a1);
+        vst1q_u16(output.offset(2 * out_stride).add(x) as *mut u16, a2);
+        vst1q_u16(output.offset(3 * out_stride).add(x) as *mut u16, a3);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_columns_3x3_r4(
+    input: *const f16,
+    output: *mut f16,
+    w: &[std::arch::aarch64::uint16x8_t; 25],
+    biasv: std::arch::aarch64::uint16x8_t,
+    width: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        let mut x = 0usize;
+        loop {
+            rows_pass_3x3_r4(input, output, w, biasv, x, in_stride, out_stride);
+            if x + 8 >= width {
+                break;
+            }
+            x = (x + 8).min(width - 8);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_pass_3x3_r4(
+    input: *const f16,
+    output: *mut f16,
+    w: &[std::arch::aarch64::uint16x8_t; 25],
+    biasv: std::arch::aarch64::uint16x8_t,
+    x: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut a0 = biasv;
+        let mut a1 = biasv;
+        let mut a2 = biasv;
+        let mut a3 = biasv;
+        macro_rules! row3 {
+            ($p:expr, $w:expr, $($acc:ident : $ky:expr),+) => {{
+                let v = vld1q_u16($p.add(0) as *const u16);
+                $( $acc = fma($acc, v, $w[$ky * 3 + 0]); )+
+                let v = vld1q_u16($p.add(1) as *const u16);
+                $( $acc = fma($acc, v, $w[$ky * 3 + 1]); )+
+                let v = vld1q_u16($p.add(2) as *const u16);
+                $( $acc = fma($acc, v, $w[$ky * 3 + 2]); )+
+            }};
+        }
+        let p0 = input.add(x);
+        let p1 = input.offset(in_stride).add(x);
+        let p2 = input.offset(2 * in_stride).add(x);
+        let p3 = input.offset(3 * in_stride).add(x);
+        let p4 = input.offset(4 * in_stride).add(x);
+        let p5 = input.offset(5 * in_stride).add(x);
+        row3!(p0, w, a0: 0);
+        row3!(p1, w, a0: 1, a1: 0);
+        row3!(p2, w, a0: 2, a1: 1, a2: 0);
+        row3!(p3, w, a1: 2, a2: 1, a3: 0);
+        row3!(p4, w, a2: 2, a3: 1);
+        row3!(p5, w, a3: 2);
+        vst1q_u16(output.add(x) as *mut u16, a0);
+        vst1q_u16(output.offset(out_stride).add(x) as *mut u16, a1);
+        vst1q_u16(output.offset(2 * out_stride).add(x) as *mut u16, a2);
+        vst1q_u16(output.offset(3 * out_stride).add(x) as *mut u16, a3);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_columns_5x5_r2(
+    input: *const f16,
+    output: *mut f16,
+    w: &[std::arch::aarch64::uint16x8_t; 25],
+    biasv: std::arch::aarch64::uint16x8_t,
+    width: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        let mut x = 0usize;
+        loop {
+            rows_pass_5x5_r2(input, output, w, biasv, x, in_stride, out_stride);
+            if x + 16 >= width {
+                break;
+            }
+            x = (x + 16).min(width - 16);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_pass_5x5_r2(
+    input: *const f16,
+    output: *mut f16,
+    w: &[std::arch::aarch64::uint16x8_t; 25],
+    biasv: std::arch::aarch64::uint16x8_t,
+    x: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut a00 = biasv;
+        let mut a01 = biasv;
+        let mut a10 = biasv;
+        let mut a11 = biasv;
+        macro_rules! row5x2 {
+            ($p:expr, $w:expr, $($al:ident : $ar:ident : $ky:expr),+) => {{
+                let v0 = vld1q_u16($p.add(0) as *const u16);
+                let v1 = vld1q_u16($p.add(8) as *const u16);
+                $( $al = fma($al, v0, $w[$ky * 5 + 0]); $ar = fma($ar, v1, $w[$ky * 5 + 0]); )+
+                let v0 = vld1q_u16($p.add(1) as *const u16);
+                let v1 = vld1q_u16($p.add(9) as *const u16);
+                $( $al = fma($al, v0, $w[$ky * 5 + 1]); $ar = fma($ar, v1, $w[$ky * 5 + 1]); )+
+                let v0 = vld1q_u16($p.add(2) as *const u16);
+                let v1 = vld1q_u16($p.add(10) as *const u16);
+                $( $al = fma($al, v0, $w[$ky * 5 + 2]); $ar = fma($ar, v1, $w[$ky * 5 + 2]); )+
+                let v0 = vld1q_u16($p.add(3) as *const u16);
+                let v1 = vld1q_u16($p.add(11) as *const u16);
+                $( $al = fma($al, v0, $w[$ky * 5 + 3]); $ar = fma($ar, v1, $w[$ky * 5 + 3]); )+
+                let v0 = vld1q_u16($p.add(4) as *const u16);
+                let v1 = vld1q_u16($p.add(12) as *const u16);
+                $( $al = fma($al, v0, $w[$ky * 5 + 4]); $ar = fma($ar, v1, $w[$ky * 5 + 4]); )+
+            }};
+        }
+        let p0 = input.add(x);
+        let p1 = input.offset(in_stride).add(x);
+        let p2 = input.offset(2 * in_stride).add(x);
+        let p3 = input.offset(3 * in_stride).add(x);
+        let p4 = input.offset(4 * in_stride).add(x);
+        let p5 = input.offset(5 * in_stride).add(x);
+        row5x2!(p0, w, a00: a01: 0);
+        row5x2!(p1, w, a00: a01: 1, a10: a11: 0);
+        row5x2!(p2, w, a00: a01: 2, a10: a11: 1);
+        row5x2!(p3, w, a00: a01: 3, a10: a11: 2);
+        row5x2!(p4, w, a00: a01: 4, a10: a11: 3);
+        row5x2!(p5, w, a10: a11: 4);
+        vst1q_u16(output.add(x) as *mut u16, a00);
+        vst1q_u16(output.add(x + 8) as *mut u16, a01);
+        vst1q_u16(output.offset(out_stride).add(x) as *mut u16, a10);
+        vst1q_u16(output.offset(out_stride).add(x + 8) as *mut u16, a11);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_columns_3x3_r2(
+    input: *const f16,
+    output: *mut f16,
+    w: &[std::arch::aarch64::uint16x8_t; 25],
+    biasv: std::arch::aarch64::uint16x8_t,
+    width: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        let mut x = 0usize;
+        loop {
+            rows_pass_3x3_r2(input, output, w, biasv, x, in_stride, out_stride);
+            if x + 16 >= width {
+                break;
+            }
+            x = (x + 16).min(width - 16);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_pass_3x3_r2(
+    input: *const f16,
+    output: *mut f16,
+    w: &[std::arch::aarch64::uint16x8_t; 25],
+    biasv: std::arch::aarch64::uint16x8_t,
+    x: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut a00 = biasv;
+        let mut a01 = biasv;
+        let mut a10 = biasv;
+        let mut a11 = biasv;
+        macro_rules! row3x2 {
+            ($p:expr, $w:expr, $($al:ident : $ar:ident : $ky:expr),+) => {{
+                let v0 = vld1q_u16($p.add(0) as *const u16);
+                let v1 = vld1q_u16($p.add(8) as *const u16);
+                $( $al = fma($al, v0, $w[$ky * 3 + 0]); $ar = fma($ar, v1, $w[$ky * 3 + 0]); )+
+                let v0 = vld1q_u16($p.add(1) as *const u16);
+                let v1 = vld1q_u16($p.add(9) as *const u16);
+                $( $al = fma($al, v0, $w[$ky * 3 + 1]); $ar = fma($ar, v1, $w[$ky * 3 + 1]); )+
+                let v0 = vld1q_u16($p.add(2) as *const u16);
+                let v1 = vld1q_u16($p.add(10) as *const u16);
+                $( $al = fma($al, v0, $w[$ky * 3 + 2]); $ar = fma($ar, v1, $w[$ky * 3 + 2]); )+
+            }};
+        }
+        let p0 = input.add(x);
+        let p1 = input.offset(in_stride).add(x);
+        let p2 = input.offset(2 * in_stride).add(x);
+        let p3 = input.offset(3 * in_stride).add(x);
+        row3x2!(p0, w, a00: a01: 0);
+        row3x2!(p1, w, a00: a01: 1, a10: a11: 0);
+        row3x2!(p2, w, a00: a01: 2, a10: a11: 1);
+        row3x2!(p3, w, a10: a11: 2);
+        vst1q_u16(output.add(x) as *mut u16, a00);
+        vst1q_u16(output.add(x + 8) as *mut u16, a01);
+        vst1q_u16(output.offset(out_stride).add(x) as *mut u16, a10);
+        vst1q_u16(output.offset(out_stride).add(x + 8) as *mut u16, a11);
     }
 }
 
@@ -753,6 +1093,64 @@ mod tests {
         for taps in [1usize, 9] {
             for block in [0..32, 32..64, 16..48, 5..27, 63..64] {
                 compare_c(taps, 64, block, 3, 1);
+            }
+        }
+    }
+    #[test]
+    fn rows_3x3_5x5_match_scalar_reference_bit_for_bit() {
+        if !crate::arm64::has_fp16() {
+            return;
+        }
+        for (kh, kw) in [(3usize, 3usize), (5, 5)] {
+            let taps: Vec<f16> =
+                (0..kh * kw).map(|t| h((t as f32 * 0.37 + 0.11).sin() * 0.4)).collect();
+            let bias = h(-0.07);
+            for &width in &[32usize, 33, 47, 64, 71, 99, 144] {
+                for &rows in &[1usize, 2, 3, 4, 5, 7, 8, 9] {
+                    let stride = width + kw - 1;
+                    let height = rows + kh - 1;
+                    let padded: Vec<f16> = (0..stride * height)
+                        .map(|i| h(((i * 37 % 211) as f32 - 105.0) * 0.013))
+                        .collect();
+                    let mut got = vec![f16::ZERO; rows * width];
+                    let done = unsafe {
+                        depthwise_rows_f16(
+                            padded.as_ptr(),
+                            got.as_mut_ptr(),
+                            &taps,
+                            kh,
+                            kw,
+                            bias,
+                            width,
+                            rows,
+                            stride as isize,
+                            width as isize,
+                        )
+                    };
+                    assert!(done);
+                    for y in 0..rows {
+                        for x in 0..width {
+                            let mut want = bias;
+                            for ky in 0..kh {
+                                for kx in 0..kw {
+                                    want = unsafe {
+                                        fma_scalar(
+                                            want,
+                                            taps[ky * kw + kx],
+                                            padded[(y + ky) * stride + x + kx],
+                                        )
+                                    };
+                                }
+                            }
+                            let g = got[y * width + x];
+                            assert_eq!(
+                                g.to_bits(),
+                                want.to_bits(),
+                                "{kh}x{kw} width={width} rows={rows} at {y},{x}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
