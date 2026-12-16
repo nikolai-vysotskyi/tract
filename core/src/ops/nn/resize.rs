@@ -2,6 +2,9 @@ use crate::internal::*;
 use crate::ops::array::MultiBroadcastTo;
 use tract_linalg::half_slice::f16_to_f32;
 use tract_linalg::half_slice::f32_to_f16;
+use tract_linalg::resample::ResampleColumn;
+use tract_linalg::resample::ResamplePlan;
+use tract_linalg::resample::resample_two_tap_f16;
 
 /// Maps an output coordinate back to the input axis. The ONNX coordinate
 /// transformation modes that have a well-defined inverse without an input ROI.
@@ -397,32 +400,16 @@ impl ResampleElement for f16 {
 /// Planes resampled together, so that one column lookup serves all of them.
 const PLANE_LANES: usize = 4;
 
-/// An output column whose two taps are both live.
-#[derive(Clone, Copy)]
-struct Column {
-    first: u32,
-    second: u32,
-    first_weight: f32,
-    second_weight: f32,
-}
-
-impl Column {
-    fn all(cols: &TwoTaps) -> Option<Vec<Column>> {
-        cols.first
-            .iter()
-            .zip(&cols.first_weight)
-            .zip(&cols.second)
-            .map(|((&i, &w), second)| {
-                let (j, v) = (*second)?;
-                Some(Column {
-                    first: u32::try_from(i).ok()?,
-                    second: u32::try_from(j).ok()?,
-                    first_weight: w,
-                    second_weight: v,
-                })
-            })
-            .collect()
-    }
+fn two_tap_columns(cols: &TwoTaps) -> Option<Vec<ResampleColumn>> {
+    cols.first
+        .iter()
+        .zip(&cols.first_weight)
+        .zip(&cols.second)
+        .map(|((&i, &w), second)| {
+            let (j, v) = (*second)?;
+            Some(ResampleColumn { first: i, second: j, first_weight: w, second_weight: v })
+        })
+        .collect()
 }
 
 /// Vertical blend of the two rows output row `y` reads, as one F32 row.
@@ -458,7 +445,7 @@ fn resample_two_tap<T: ResampleElement>(
     rows: &TwoTaps,
     cols: &TwoTaps,
 ) {
-    match Column::all(cols) {
+    match two_tap_columns(cols) {
         Some(columns) => resample_lanes(input, output, dims_in, dims_out, rows, &columns),
         None => resample_scalar(input, output, dims_in, dims_out, rows, cols),
     }
@@ -497,7 +484,7 @@ fn resample_lanes<T: ResampleElement>(
     (h_in, w_in): (usize, usize),
     (h_out, w_out): (usize, usize),
     rows: &TwoTaps,
-    columns: &[Column],
+    columns: &[ResampleColumn],
 ) {
     let (plane_in, plane_out) = (h_in * w_in, h_out * w_out);
     let (mut scratch_a, mut scratch_b) = (vec![0f32; w_in], vec![0f32; w_in]);
@@ -519,7 +506,7 @@ fn resample_lanes<T: ResampleElement>(
                 *p = [*a, *b, *c, *d];
             }
             for (o, c) in blended.iter_mut().zip(columns) {
-                let (a, b) = (packed[c.first as usize], packed[c.second as usize]);
+                let (a, b) = (packed[c.first], packed[c.second]);
                 *o = std::array::from_fn(|l| 0.0 + c.first_weight * a[l] + c.second_weight * b[l]);
             }
             let [l0, l1, l2, l3] = &mut lines;
@@ -669,7 +656,7 @@ impl Resize {
         ) else {
             return Ok(None);
         };
-        let mut output = Tensor::zero_dt(dt, output_shape)?;
+        let mut output = unsafe { Tensor::uninitialized_dt(dt, output_shape)? };
         let (dims_in, dims_out) = ((shape[h], shape[w]), (output_shape[h], output_shape[w]));
         if dt == f32::datum_type() {
             let src = input.try_as_plain_ram()?.as_slice::<f32>()?;
@@ -677,10 +664,29 @@ impl Resize {
             let dst = dst.as_slice_mut::<f32>()?;
             resample_two_tap(src, dst, dims_in, dims_out, &rows, &cols);
         } else {
-            let src = input.try_as_plain_ram()?.as_slice::<f16>()?;
-            let mut dst = output.try_as_plain_ram_mut()?;
-            let dst = dst.as_slice_mut::<f16>()?;
-            resample_two_tap(src, dst, dims_in, dims_out, &rows, &cols);
+            let mut done = false;
+            if let Some(columns) = two_tap_columns(&cols) {
+                let src = input.try_as_plain_ram()?.as_slice::<f16>()?;
+                let mut dst = output.try_as_plain_ram_mut()?;
+                let dst = dst.as_slice_mut::<f16>()?;
+                let plan = ResamplePlan {
+                    h_in: dims_in.0,
+                    w_in: dims_in.1,
+                    h_out: dims_out.0,
+                    w_out: dims_out.1,
+                    row_first: &rows.first,
+                    row_second: &rows.second,
+                    row_first_weight: &rows.first_weight,
+                    columns: &columns,
+                };
+                done = resample_two_tap_f16(src, dst, &plan);
+            }
+            if !done {
+                let src = input.try_as_plain_ram()?.as_slice::<f16>()?;
+                let mut dst = output.try_as_plain_ram_mut()?;
+                let dst = dst.as_slice_mut::<f16>()?;
+                resample_two_tap(src, dst, dims_in, dims_out, &rows, &cols);
+            }
         }
         Ok(Some(output))
     }
