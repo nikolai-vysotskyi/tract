@@ -30,6 +30,7 @@ pub struct LazyPackedInput {
     mn: usize,
     k_stride: isize,
     prefetch_panels: usize,
+    apply_gelu: bool,
 }
 
 impl LazyPackedInput {
@@ -71,7 +72,16 @@ impl LazyPackedInput {
             mn,
             k_stride,
             prefetch_panels: crate::knobs::TRACT_LAZY_PACK_PREFETCH_PANELS.get(),
+            apply_gelu: false,
         }))
+    }
+
+    /// Also apply the tanh-approximation GELU to every element of each packed panel, so
+    /// an element-wise GELU between a producer and this matmul is absorbed in the pack.
+    /// Only valid for an f16 `PackedFormat`.
+    pub fn with_gelu(mut self) -> Self {
+        self.apply_gelu = true;
+        self
     }
 
     /// Pack a full panel whose mn axis is a contiguous run per k row: each row copies
@@ -182,6 +192,16 @@ impl MMMInputValue for LazyPackedInput {
                 ));
             }
         }
+        if self.apply_gelu {
+            ensure!(
+                self.format.dt == f16::datum_type(),
+                "gelu on pack needs an f16 packed format, got {:?}",
+                self.format.dt
+            );
+            let elems = self.k * r;
+            let panel = unsafe { std::slice::from_raw_parts_mut(scratch as *mut f16, elems) };
+            crate::routines::gelu_approx_f16(panel)?;
+        }
         Ok(scratch)
     }
 
@@ -198,6 +218,7 @@ impl MMMInputValue for LazyPackedInput {
     }
 
     fn extract_at_mn_f16(&self, mn: usize, slice: &mut [f16]) -> TractResult<()> {
+        ensure!(!self.apply_gelu, "no element extraction from gelu-packed input");
         ensure!(slice.len() == self.k && mn < self.mn);
         for (k, slot) in slice.iter_mut().enumerate() {
             *slot = f16::from_f32(self.source_at(k, mn)?);
@@ -206,6 +227,7 @@ impl MMMInputValue for LazyPackedInput {
     }
 
     fn extract_at_mn_f32(&self, mn: usize, slice: &mut [f32]) -> TractResult<()> {
+        ensure!(!self.apply_gelu, "no element extraction from gelu-packed input");
         ensure!(slice.len() == self.k && mn < self.mn);
         for (k, slot) in slice.iter_mut().enumerate() {
             *slot = self.source_at(k, mn)?;
@@ -335,6 +357,46 @@ mod tests {
         panels_match_eager(f16::datum_type(), 8, &[7, 53], 0, 1);
         panels_match_eager(f16::datum_type(), 32, &[5, 100], 0, 1);
         panels_match_eager(f16::datum_type(), 24, &[5, 70], 0, 1);
+    }
+
+    #[test]
+    fn gelu_pack_matches_gelu_then_eager_pack() {
+        for shape in [[7usize, 53], [16, 40], [5, 37]] {
+            let len = shape.iter().product::<usize>();
+            let tensor = Tensor::from_shape(
+                &shape,
+                &(0..len).map(|i| i as f32 * 0.125 - 3.0).collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .cast_to_dt(f16::datum_type())
+            .unwrap()
+            .into_owned();
+            let format = PackedFormat::new(f16::datum_type(), 16, 16);
+            let lazy = LazyPackedInput::new(&format, Arc::new(tensor.clone()), 0, 0, 1)
+                .unwrap()
+                .expect("contiguous mn should be lazy")
+                .with_gelu();
+            let mut flat: Vec<f16> =
+                tensor.to_plain_array_view::<f16>().unwrap().as_slice().unwrap().to_vec();
+            crate::routines::gelu_approx_f16(&mut flat).unwrap();
+            let gelled = Tensor::from_shape(&shape[..], &flat[..]).unwrap();
+            let eager = format.pack_tensor(&gelled, 0, 1).unwrap();
+            assert_eq!(lazy.panels_count(), eager.panels_count());
+            let layout = lazy.scratch_panel_buffer_layout().unwrap();
+            let mut scratch = unsafe { Blob::for_layout(layout) };
+            for i in 0..lazy.panels_count() {
+                let p = lazy.panel_bytes(i, Some(scratch.as_mut_ptr())).unwrap();
+                let e = eager.panel_bytes(i, None).unwrap();
+                let k_bytes = lazy.k() * 16 * f16::datum_type().size_of();
+                unsafe {
+                    assert_eq!(
+                        std::slice::from_raw_parts(p, k_bytes),
+                        std::slice::from_raw_parts(e, k_bytes),
+                        "panel {i} of {shape:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

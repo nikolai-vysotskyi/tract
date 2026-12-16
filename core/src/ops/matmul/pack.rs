@@ -1,6 +1,7 @@
 use crate::axes::Axis;
 use crate::internal::*;
 use ndarray::*;
+use tract_data::half::f16;
 use tract_linalg::block_quant::{
     BlockQuantStorage, PackedBlockQuantFact, PackedBlockQuantFormat, block_quant_slice,
 };
@@ -27,6 +28,8 @@ pub struct OptMatMulPack {
     pub(crate) k_axis: usize,
     pub(crate) mn_axis: usize,
     pub(crate) lazy_min_bytes: usize,
+    /// Apply the tanh-approximate GELU to every packed element (f16 PackedFormat only).
+    pub(crate) gelu_on_pack: bool,
 }
 
 impl Op for OptMatMulPack {
@@ -233,6 +236,43 @@ impl TypedOp for OptMatMulPack {
         ))
     }
 
+    /// Fuses a preceding non-fast f16 `GeluApproximate` into this activation pack when the
+    /// GELU has this pack as its only consumer and the pack reads it straight (same shape, so
+    /// the k/mn axes still apply). The pack then applies the element-wise GELU to each panel
+    /// it builds, which is bit-identical to evaluating the GELU op on the tensor first and
+    /// saves a full read/write pass over the activation. Only f16 `PackedFormat` packers.
+    fn declutter(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        rule_if!(!self.gelu_on_pack);
+        rule_if!(node.inputs.len() == 1);
+        let in_fact = model.outlet_fact(node.inputs[0])?;
+        rule_if!(in_fact.konst.is_none() && in_fact.exotic_fact.is_none());
+        rule_if!(in_fact.datum_type == DatumType::F16);
+        let mn = in_fact.shape[self.mn_axis].to_usize()?;
+        let k = in_fact.shape[self.k_axis].to_usize()?;
+        let mode = self.mode_picker.pick(mn)?;
+        let format = self.packers[mode].downcast_ref::<PackedFormat>();
+        rule_if!(format.is_some_and(|f| f.dt == DatumType::F16 && k * f.r % 8 == 0));
+        let gelu_node = model.node(node.inputs[0].node);
+        rule_if_some!(ew = gelu_node.op_as::<crate::ops::element_wise::ElementWiseOp>());
+        rule_if_some!(gelu = ew.0.downcast_ref::<crate::ops::nn::GeluApproximate>());
+        rule_if!(!gelu.fast_impl);
+        rule_if!(!model.output_outlets()?.contains(&node.inputs[0]));
+        let single =
+            model.single_succ(gelu_node.id).is_ok_and(|s| s.is_some_and(|s| s.id == node.id));
+        rule_if!(single);
+        let mut new_op = self.clone();
+        new_op.gelu_on_pack = true;
+        let mut patch = TypedModelPatch::new(format!("fuse gelu into {}", node.name));
+        let upstream = patch.tap_model(model, gelu_node.inputs[0])?;
+        let output = patch.wire_node(&node.name, new_op, &[upstream])?;
+        patch.shunt_outside(model, node.id.into(), output[0])?;
+        Ok(Some(patch))
+    }
+
     fn axes_mapping(
         &self,
         inputs: &[&TypedFact],
@@ -271,6 +311,7 @@ impl OptMatMulPack {
         let packer = &self.packers[mode];
         let output_shape: TVec<usize> = self.output_shape(input.shape());
         if let Some(strided) = packer.downcast_ref::<tract_linalg::strided_panel::StridedKMajor>() {
+            ensure!(!self.gelu_on_pack, "gelu on pack does not support a strided panel format");
             // Share the activation allocation. A copy here is the pack this format exists to skip.
             let arc = input.as_arc_tensor().unwrap().clone();
             let values = if output_shape.iter().all(|d| *d == 1) {
@@ -322,7 +363,7 @@ impl OptMatMulPack {
                 let lazy =
                     LazyPackedInput::new(format, arc.clone(), offset, self.k_axis, self.mn_axis)?;
                 values.push(match lazy {
-                    Some(lazy) => Box::new(lazy),
+                    Some(lazy) => Box::new(if self.gelu_on_pack { lazy.with_gelu() } else { lazy }),
                     None => {
                         let view = TensorView::from_bytes(
                             &input,
@@ -330,7 +371,12 @@ impl OptMatMulPack {
                             input.shape(),
                             input.strides(),
                         )?;
-                        format.prepare_one_view(&view, self.k_axis, self.mn_axis)?
+                        let mut value =
+                            format.prepare_one_view(&view, self.k_axis, self.mn_axis)?;
+                        if self.gelu_on_pack {
+                            self.gelu_packed_value(&mut *value)?;
+                        }
+                        value
                     }
                 });
             }
@@ -339,7 +385,10 @@ impl OptMatMulPack {
             return Ok(tvec!(stores.into_tvalue()));
         }
         let stores = if output_shape.iter().all(|d| *d == 1) {
-            let packed = packer.prepare_one_view(&input.view(), self.k_axis, self.mn_axis)?;
+            let mut packed = packer.prepare_one_view(&input.view(), self.k_axis, self.mn_axis)?;
+            if self.gelu_on_pack {
+                self.gelu_packed_value(&mut *packed)?;
+            }
             PackedMatrixStorage::new_batched(&output_shape, tvec![packed])
                 .into_tensor(input.datum_type())
         } else {
@@ -363,11 +412,51 @@ impl OptMatMulPack {
                     input.shape(),
                     input.strides(),
                 )?;
-                values.push(packer.prepare_one_view(&view, self.k_axis, self.mn_axis)?);
+                let mut value = packer.prepare_one_view(&view, self.k_axis, self.mn_axis)?;
+                if self.gelu_on_pack {
+                    self.gelu_packed_value(&mut *value)?;
+                }
+                values.push(value);
             }
             PackedMatrixStorage::new_batched(&output_shape, values).into_tensor(input.datum_type())
         };
         Ok(tvec!(stores.into_tvalue()))
+    }
+
+    /// Applies the f16 tanh-approximate GELU in place to every panel of an eagerly packed
+    /// value, which is elementwise identical to applying it before packing.
+    fn gelu_packed_value(&self, value: &mut dyn MMMInputValue) -> TractResult<()> {
+        let packed = value
+            .downcast_mut::<EagerPackedInput>()
+            .context("gelu on pack needs an eagerly packed value")?;
+        let format = packed
+            .fact
+            .format
+            .downcast_ref::<PackedFormat>()
+            .context("gelu on pack needs a plain packed format")?;
+        ensure!(
+            format.dt == tract_data::half::f16::datum_type(),
+            "gelu on pack needs an f16 packed format, got {:?}",
+            format.dt
+        );
+        let elems = packed.fact.k * format.r;
+        let panel_bytes = packed.panel_bytes;
+        let panels = packed.mn.div_ceil(format.r);
+        ensure!(elems % 8 == 0, "gelu on pack panel of {elems} elements is not a multiple of 8");
+        let row_bytes = elems * 2;
+        ensure!(panel_bytes >= row_bytes, "gelu on pack panel stride {panel_bytes} < {row_bytes}");
+        let packed =
+            Arc::get_mut(&mut packed.packed).context("gelu on pack: packed blob shared")?;
+        let bytes = packed.as_bytes_mut();
+        for panel in 0..panels {
+            let start = panel * panel_bytes;
+            ensure!(start + row_bytes <= bytes.len(), "gelu on pack panel {panel} out of blob");
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(bytes.as_mut_ptr().add(start) as *mut f16, elems)
+            };
+            tract_linalg::routines::gelu_approx_f16(slice)?;
+        }
+        Ok(())
     }
 
     /// The plain packed format `input` of this shape is packed with, if any:

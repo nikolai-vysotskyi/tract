@@ -170,6 +170,7 @@ impl Conv {
                     mn_axis: 1,
                     mode_picker: ModePicker::Single,
                     lazy_min_bytes: usize::MAX,
+                    gelu_on_pack: false,
                 },
                 &[kernel],
             )?

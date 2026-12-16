@@ -7,10 +7,7 @@ use crate::ops::math::PowConst;
 use crate::ops::math::Square;
 
 use tract_data::half::f16;
-use tract_linalg::half_slice::f16_to_f32;
-use tract_linalg::half_slice::f32_to_f16;
 use tract_linalg::routines::Func;
-use tract_linalg::routines::best_for;
 
 fn gelu_approx_f32(x: f32, pow: i32) -> f32 {
     let sqrt_2_over_pi = (2.0 / std::f32::consts::PI).sqrt();
@@ -25,19 +22,7 @@ element_wise!(gelu_approximate, GeluApproximate { fast_impl: bool },
             });
             return Ok(());
         }
-        let native = best_for(Func::Gelu, f16::datum_type(), &tract_linalg::isa::native());
-        if native.is_some_and(|r| r.arch.is_some() && !r.round_trip) {
-            return Func::Gelu.ew_f16()?.run(xs);
-        }
-        let kernel = Func::Gelu.ew_f32()?;
-        let mut wide = [0f32; 1024];
-        for chunk in xs.chunks_mut(wide.len()) {
-            let wide = &mut wide[..chunk.len()];
-            f16_to_f32(chunk, wide);
-            kernel.run(wide)?;
-            f32_to_f16(wide, chunk);
-        }
-        Ok(())
+        tract_linalg::routines::gelu_approx_f16(xs)
     },
     [f32] => |op, xs| {
         if op.fast_impl {

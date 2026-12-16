@@ -967,6 +967,7 @@ fn optimized_mat_mul(
                 k_axis: op.a_k(),
                 mn_axis: op.a_m(),
                 lazy_min_bytes: usize::MAX,
+                gelu_on_pack: false,
             })
         }
     } else if strided_a {
@@ -976,6 +977,7 @@ fn optimized_mat_mul(
             k_axis: op.a_k(),
             mn_axis: op.a_m(),
             lazy_min_bytes: usize::MAX,
+            gelu_on_pack: false,
         })
     } else {
         Box::new(OptMatMulPack {
@@ -995,6 +997,7 @@ fn optimized_mat_mul(
             } else {
                 usize::MAX
             },
+            gelu_on_pack: false,
         })
     };
     let pa = patch.wire_node(format!("{prefix}.pack_a"), pack_a, &[taps[0]])?[0];
@@ -1007,6 +1010,7 @@ fn optimized_mat_mul(
             packers: impls.iter().map(|(mmm, p, _)| mmm.packings()[*p].1.clone()).collect(),
             mode_picker: mode_picker.clone(),
             lazy_min_bytes: usize::MAX,
+            gelu_on_pack: false,
         },
         &[taps[1]],
     )?[0];
