@@ -1215,6 +1215,23 @@ mod test {
     }
 
     #[test]
+    fn held_output_is_not_overwritten_by_next_run() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let input = model.add_source("a", f32::fact([4096]).into())?;
+        let output = model.wire_node("relu", crate::ops::nn::leaky_relu(0.0), &[input])?[0];
+        model.select_output_outlets(&[output])?;
+        let plan = model.into_runnable()?;
+        let mut state = plan.spawn()?;
+        let first_input = tensor1(&vec![-1.0f32; 4096]);
+        let first = state.run(tvec!(first_input.into_tvalue()))?;
+        let second_input = tensor1(&vec![2.0f32; 4096]);
+        let second = state.run(tvec!(second_input.into_tvalue()))?;
+        assert_eq!(*first[0], tensor1(&vec![0.0f32; 4096]));
+        assert_eq!(*second[0], tensor1(&vec![2.0f32; 4096]));
+        Ok(())
+    }
+
+    #[test]
     fn run_reuse_drains_the_caller_buffer_turn_after_turn() -> TractResult<()> {
         let mut model = TypedModel::default();
         let n = model.symbols.sym("N");
