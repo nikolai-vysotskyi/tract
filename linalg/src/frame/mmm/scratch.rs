@@ -1,4 +1,7 @@
-use super::{EagerPackedInput, FusedKerSpec, FusedSpec, MatMatMulKer, OutputStore, OutputStoreKer};
+use super::{
+    AsInputValue, EagerPackedInput, FusedKerSpec, FusedSpec, MatMatMulKer, OutputStore,
+    OutputStoreKer,
+};
 use crate::{BinOp, LADatum};
 use downcast_rs::{Downcast, impl_downcast};
 use std::cell::RefCell;
@@ -85,25 +88,44 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
     /// row-outer and unblocked: each A panel is extracted once per rectangle, at
     /// the cost of re-streaming B per A panel.
     pub(super) extracts_a: bool,
-    /// One eager product plus one store: their per-tile specs are written directly.
+    /// One product plus one store (and per-row/per-col extras): valid tiles write their specs directly.
     simple: Option<SimpleTile>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct EagerPanels {
-    a_base: usize,
-    b_base: usize,
-    a_panel_bytes: usize,
-    b_panel_bytes: usize,
+struct SimplePanel {
+    base: usize,
+    panel_bytes: usize,
+    eager: bool,
+    loc: usize,
+    buffer: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SimpleAdd {
+    ker_spec: usize,
+    spec: usize,
+    a: SimplePanel,
+    b: SimplePanel,
     k: usize,
     packing: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SimpleExtra {
+    ker_spec: usize,
+    row: bool,
+    op: BinOp,
+    base: usize,
+}
+
+const SIMPLE_EXTRAS: usize = 4;
+
 #[derive(Debug)]
 struct SimpleTile {
-    add_ker_spec: usize,
+    add: SimpleAdd,
+    extras: [Option<SimpleExtra>; SIMPLE_EXTRAS],
     store_ker_spec: usize,
-    add: EagerPanels,
     store: OutputStore,
 }
 
@@ -116,8 +138,6 @@ struct LocDependent {
     // offset of its associated dynamic-size buffers
     buffer_a: Option<usize>,
     buffer_b: Option<usize>,
-    // eager packed operands: panel pointers are plain base + panel * stride
-    eager: Option<EagerPanels>,
     // direct store: tile pointer is base + tile strides
     store: Option<OutputStore>,
 }
@@ -200,15 +220,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         let mut offset = 0;
         let mut align = std::mem::size_of::<*const ()>();
         fn ld(spec: usize, uspec: usize, loc: usize) -> LocDependent {
-            LocDependent {
-                spec,
-                ker_spec: uspec,
-                loc,
-                buffer_a: None,
-                buffer_b: None,
-                eager: None,
-                store: None,
-            }
+            LocDependent { spec, ker_spec: uspec, loc, buffer_a: None, buffer_b: None, store: None }
         }
         for (ix, spec) in specs.iter().enumerate() {
             offset = offset.next_multiple_of(&align);
@@ -313,22 +325,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         // panels than `m` and `n` call for: keep it out of the kernel.
                         continue;
                     }
-                    let eager = match (
-                        a.downcast_ref::<EagerPackedInput>(),
-                        b.downcast_ref::<EagerPackedInput>(),
-                    ) {
-                        (Some(ea), Some(eb)) => Some(EagerPanels {
-                            a_base: ea.packed.as_ptr() as usize,
-                            b_base: eb.packed.as_ptr() as usize,
-                            a_panel_bytes: ea.panel_bytes,
-                            b_panel_bytes: eb.panel_bytes,
-                            k,
-                            packing: *packing,
-                        }),
-                        _ => None,
-                    };
                     let mut ld = ld(ix, self.ker_specs.len(), offset);
-                    ld.eager = eager;
                     offset += std::mem::size_of::<AddMatMulTemp>();
                     if let Some(tmp) = a_buffer {
                         align = tmp.align().lcm(&align);
@@ -357,26 +354,93 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         self.blob_size = offset;
         self.blob_align = align;
 
-        if self.loc_dependent.len() == 2 {
-            let (mut add, mut store, mut ok) = (None, None, true);
+        if !self.loc_dependent.is_empty() {
+            let mut add: Option<SimpleAdd> = None;
+            let mut store_ker_spec = None;
+            let mut store = None;
+            let mut extras: [Option<SimpleExtra>; SIMPLE_EXTRAS] = [None; SIMPLE_EXTRAS];
+            let mut nextra = 0;
+            let mut ok = true;
             for ld in &self.loc_dependent {
-                if let Some(e) = ld.eager {
-                    if add.is_some() {
-                        ok = false;
-                    }
-                    add = Some((ld.ker_spec, e));
-                } else if let Some(s) = ld.store {
+                if let Some(s) = ld.store {
                     if store.is_some() {
                         ok = false;
                     }
-                    store = Some((ld.ker_spec, s));
-                } else {
+                    store_ker_spec = Some(ld.ker_spec);
+                    store = Some(s);
+                    continue;
+                }
+                let Some(spec) = specs.get(ld.spec) else {
                     ok = false;
+                    continue;
+                };
+                match spec {
+                    FS::AddMatMul { a, b, packing } => {
+                        if add.is_some() {
+                            ok = false;
+                            continue;
+                        }
+                        let panel =
+                            |value: &AsInputValue<'_>, loc: usize, buffer: Option<usize>| {
+                                match value.downcast_ref::<EagerPackedInput>() {
+                                    Some(e) => SimplePanel {
+                                        base: e.packed.as_ptr() as usize,
+                                        panel_bytes: e.panel_bytes,
+                                        eager: true,
+                                        loc,
+                                        buffer,
+                                    },
+                                    None => SimplePanel {
+                                        base: 0,
+                                        panel_bytes: 0,
+                                        eager: false,
+                                        loc,
+                                        buffer,
+                                    },
+                                }
+                            };
+                        add = Some(SimpleAdd {
+                            ker_spec: ld.ker_spec,
+                            spec: ld.spec,
+                            a: panel(a, ld.loc, ld.buffer_a),
+                            b: panel(b, ld.loc, ld.buffer_b),
+                            k: a.k(),
+                            packing: *packing,
+                        });
+                    }
+                    FS::BinPerRow(v, op) => {
+                        if nextra >= SIMPLE_EXTRAS {
+                            ok = false;
+                            continue;
+                        }
+                        extras[nextra] = Some(SimpleExtra {
+                            ker_spec: ld.ker_spec,
+                            row: true,
+                            op: *op,
+                            base: v.as_ptr_unchecked::<TI>() as usize,
+                        });
+                        nextra += 1;
+                    }
+                    FS::BinPerCol(v, op) => {
+                        if nextra >= SIMPLE_EXTRAS {
+                            ok = false;
+                            continue;
+                        }
+                        extras[nextra] = Some(SimpleExtra {
+                            ker_spec: ld.ker_spec,
+                            row: false,
+                            op: *op,
+                            base: v.as_ptr_unchecked::<TI>() as usize,
+                        });
+                        nextra += 1;
+                    }
+                    _ => ok = false,
                 }
             }
             if ok {
-                if let (Some((add_ker_spec, add)), Some((store_ker_spec, store))) = (add, store) {
-                    self.simple = Some(SimpleTile { add_ker_spec, store_ker_spec, add, store });
+                if let (Some(add), Some(store_ker_spec), Some(store)) = (add, store_ker_spec, store)
+                {
+                    self.simple = Some(SimpleTile { add, extras, store_ker_spec, store });
                 }
             }
         }
@@ -467,31 +531,95 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             use FusedKerSpec as FKS;
             use FusedSpec as FS;
             if let Some(p) = &self.simple {
-                let dst = tls.ker_specs::<TI>();
-                *dst.get_unchecked_mut(p.add_ker_spec) = FKS::AddMatMul {
-                    k: p.add.k,
-                    pa: (p.add.a_base as *const u8).add(down * p.add.a_panel_bytes),
-                    pb: (p.add.b_base as *const u8).add(right * p.add.b_panel_bytes),
-                    packing: p.add.packing,
+                let add = &p.add;
+                let (pa, pb) = if add.a.eager && add.b.eager {
+                    (
+                        (add.a.base as *const u8).add(down * add.a.panel_bytes),
+                        (add.b.base as *const u8).add(right * add.b.panel_bytes),
+                    )
+                } else {
+                    let (FS::AddMatMul { a, b, .. }) = specs.get_unchecked(add.spec) else {
+                        std::hint::unreachable_unchecked()
+                    };
+                    let mut pa = if add.a.eager {
+                        (add.a.base as *const u8).add(down * add.a.panel_bytes)
+                    } else {
+                        std::ptr::null()
+                    };
+                    let mut pb = if add.b.eager {
+                        (add.b.base as *const u8).add(right * add.b.panel_bytes)
+                    } else {
+                        std::ptr::null()
+                    };
+                    if !add.a.eager {
+                        let temp = (tls.blob.as_mut_ptr().add(add.a.loc) as *mut AddMatMulTemp)
+                            .as_mut()
+                            .unwrap();
+                        if temp.panel_a_id != down {
+                            temp.ptr_a = a.panel_bytes(
+                                down,
+                                add.a.buffer.map(|o| tls.blob.as_mut_ptr().add(o)),
+                            )?;
+                            temp.panel_a_id = down;
+                        }
+                        pa = temp.ptr_a;
+                    }
+                    if !add.b.eager {
+                        let temp = (tls.blob.as_mut_ptr().add(add.b.loc) as *mut AddMatMulTemp)
+                            .as_mut()
+                            .unwrap();
+                        if temp.panel_b_id != right {
+                            temp.ptr_b = b.panel_bytes(
+                                right,
+                                add.b.buffer.map(|o| tls.blob.as_mut_ptr().add(o)),
+                            )?;
+                            temp.panel_b_id = right;
+                        }
+                        pb = temp.ptr_b;
+                    }
+                    (pa, pb)
                 };
-                *dst.get_unchecked_mut(p.store_ker_spec) = FKS::Store(p.store.tile_c(down, right));
+                let store = p.store.tile_c(down, right);
+                let mut extra_specs = [FKS::Done; SIMPLE_EXTRAS];
+                for (slot, extra) in p.extras.iter().enumerate() {
+                    if let Some(extra) = extra {
+                        let ptr = (extra.base as *const TI).add(if extra.row {
+                            down * ker.mr()
+                        } else {
+                            right * ker.nr()
+                        });
+                        extra_specs[slot] = match (extra.row, extra.op) {
+                            (true, BinOp::Min) => FKS::PerRowMin(ptr),
+                            (true, BinOp::Max) => FKS::PerRowMax(ptr),
+                            (true, BinOp::Add) => FKS::PerRowAdd(ptr),
+                            (true, BinOp::Mul) => FKS::PerRowMul(ptr),
+                            (true, BinOp::Sub) => FKS::PerRowSub(ptr),
+                            (true, BinOp::SubF) => FKS::PerRowSubF(ptr),
+                            (false, BinOp::Min) => FKS::PerColMin(ptr),
+                            (false, BinOp::Max) => FKS::PerColMax(ptr),
+                            (false, BinOp::Add) => FKS::PerColAdd(ptr),
+                            (false, BinOp::Mul) => FKS::PerColMul(ptr),
+                            (false, BinOp::Sub) => FKS::PerColSub(ptr),
+                            (false, BinOp::SubF) => FKS::PerColSubF(ptr),
+                            (_, BinOp::Div | BinOp::DivF) => std::hint::unreachable_unchecked(),
+                        };
+                    }
+                }
+                let dst = tls.ker_specs::<TI>();
+                *dst.get_unchecked_mut(add.ker_spec) =
+                    FKS::AddMatMul { k: add.k, pa, pb, packing: add.packing };
+                for (slot, extra) in p.extras.iter().enumerate() {
+                    if let Some(extra) = extra {
+                        *dst.get_unchecked_mut(extra.ker_spec) = extra_specs[slot];
+                    }
+                }
+                *dst.get_unchecked_mut(p.store_ker_spec) = FKS::Store(store);
                 return Ok(());
             }
             let ScratchSpaceImpl { ker_specs, loc_dependent, .. } = self;
             // Empty products have no kernel spec.
             debug_assert!(ker_specs.len() <= specs.len() + 2);
-            for LocDependent { spec, ker_spec, loc, buffer_a, buffer_b, eager, store } in
-                loc_dependent
-            {
-                if let Some(e) = eager {
-                    *tls.ker_specs::<TI>().get_unchecked_mut(*ker_spec) = FKS::AddMatMul {
-                        k: e.k,
-                        pa: (e.a_base as *const u8).add(down * e.a_panel_bytes),
-                        pb: (e.b_base as *const u8).add(right * e.b_panel_bytes),
-                        packing: e.packing,
-                    };
-                    continue;
-                }
+            for LocDependent { spec, ker_spec, loc, buffer_a, buffer_b, store } in loc_dependent {
                 if let Some(s) = store {
                     *tls.ker_specs::<TI>().get_unchecked_mut(*ker_spec) =
                         FKS::Store(s.tile_c(down, right));
@@ -584,15 +712,8 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             // is skipped for the same tile. Every other kernel and every
             // short-N or non-contiguous store stays on the scratch path.
             let direct = partial_m_direct(ker, specs, m_remnant, n_remnant);
-            for LocDependent {
-                spec,
-                ker_spec: uspec,
-                loc,
-                buffer_a,
-                buffer_b,
-                eager: _,
-                store: _,
-            } in &self.loc_dependent
+            for LocDependent { spec, ker_spec: uspec, loc, buffer_a, buffer_b, store: _ } in
+                &self.loc_dependent
             {
                 let loc = tls.blob.as_mut_ptr().add(*loc);
                 let spec = specs.get_unchecked(*spec);

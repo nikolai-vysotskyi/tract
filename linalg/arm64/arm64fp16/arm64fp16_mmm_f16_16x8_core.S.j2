@@ -28,6 +28,19 @@
 
     str         q8, [sp, #-16]!
 
+    ldr         x2, [x0]
+    cmp         x2, #1
+    b.ne        .non_linear
+
+    {% for r in range(16, 32) %}
+        eor         v{{r}}.8b, v{{r}}.8b, v{{r}}.8b
+    {% endfor %}
+    add         x0, x0, #40
+    ldr         x2, [x0]
+    cmp         x2, #28
+    beq         .add_mat_mul
+    b           .dispatch_loaded
+
 {% include "dispatcher.j2" %}
 
 .add_mat_mul:
@@ -141,7 +154,7 @@
         add x5, x5, x7
     {% endfor %}
 
-    b           .non_linear_loop
+    b           .store_done
 
 // Each half of the tile is transposed into v0 to v7, one row per register.
 .store_col_contiguous:
@@ -165,7 +178,7 @@
         {% endfor %}
     {% endfor %}
 
-    b           .non_linear_loop
+    b           .store_done
 
 .store_strides_generic:
 
@@ -179,7 +192,13 @@
         add x5, x5, x7
     {% endfor %}
 
-    b           .non_linear_loop
+    b           .store_done
+
+.store_done:
+    ldr         x2, [x0, #40]
+    cbnz        x2, .non_linear_loop
+    mov         x0, #0
+    b           .return
 
 .return:
     ldr         q8, [sp], #16
