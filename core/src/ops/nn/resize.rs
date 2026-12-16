@@ -395,7 +395,9 @@ impl ResampleElement for f16 {
 }
 
 /// Resamples the trailing `(height, width)` planes of `input` into `output` through one F32
-/// row of the vertical result at a time.
+/// row of the vertical result at a time. When the width is untouched the fused row is narrowed
+/// straight to the output instead of being resampled along columns.
+#[allow(clippy::too_many_arguments)]
 fn resample_two_tap<T: ResampleElement>(
     input: &[T],
     output: &mut [T],
@@ -403,6 +405,7 @@ fn resample_two_tap<T: ResampleElement>(
     (h_out, w_out): (usize, usize),
     rows: &TwoTaps,
     cols: &TwoTaps,
+    width_untouched: bool,
 ) {
     let (mut scratch_a, mut scratch_b) = (vec![0f32; w_in], vec![0f32; w_in]);
     let (mut mid, mut line) = (vec![0f32; w_in], vec![0f32; w_out]);
@@ -419,6 +422,10 @@ fn resample_two_tap<T: ResampleElement>(
                 for (m, a) in mid.iter_mut().zip(a) {
                     *m = 0.0 + w * a;
                 }
+            }
+            if width_untouched {
+                T::narrow(&mid[..w_out], dst);
+                continue;
             }
             for (x, l) in line.iter_mut().enumerate() {
                 let mut acc = 0.0 + cols.first_weight[x] * mid[cols.first[x]];
@@ -539,8 +546,9 @@ impl Resize {
     }
 
     /// Resamples the last two axes of an F32 or F16 tensor in one fused pass when every other
-    /// axis is left alone and no output cell of either axis reads more than two taps. The
-    /// arithmetic is that of the per-axis passes: rows first, then columns, computed in F32.
+    /// axis is left alone, at least one of the two is resampled, and no output cell of either
+    /// resampled axis reads more than two taps. The arithmetic is that of the per-axis passes:
+    /// rows first, then columns, computed in F32.
     fn resample_two_tap(
         &self,
         input: &Tensor,
@@ -551,20 +559,36 @@ impl Resize {
         if rank < 2 || !(dt == f32::datum_type() || dt == f16::datum_type()) {
             return Ok(None);
         }
+        let (h, w) = (rank - 2, rank - 1);
         let untouched = |axis: usize| shape[axis] == output_shape[axis] && scales[axis] == 1.0;
         if !(0..rank - 2).all(untouched)
-            || untouched(rank - 2)
-            || untouched(rank - 1)
+            || (untouched(h) && untouched(w))
             || shape.iter().chain(output_shape).any(|d| *d == 0)
         {
             return Ok(None);
         }
-        let (h, w) = (rank - 2, rank - 1);
-        let (Some(rows), Some(cols)) = (
-            TwoTaps::new(&self.plan_axis(scales[h], shape[h], output_shape[h])),
-            TwoTaps::new(&self.plan_axis(scales[w], shape[w], output_shape[w])),
-        ) else {
-            return Ok(None);
+        let identity = |len: usize| TwoTaps {
+            first: (0..len).collect(),
+            first_weight: vec![1.0; len],
+            second: vec![None; len],
+        };
+        let rows = if untouched(h) {
+            identity(shape[h])
+        } else {
+            let Some(rows) = TwoTaps::new(&self.plan_axis(scales[h], shape[h], output_shape[h]))
+            else {
+                return Ok(None);
+            };
+            rows
+        };
+        let cols = if untouched(w) {
+            identity(shape[w])
+        } else {
+            let Some(cols) = TwoTaps::new(&self.plan_axis(scales[w], shape[w], output_shape[w]))
+            else {
+                return Ok(None);
+            };
+            cols
         };
         let mut output = Tensor::zero_dt(dt, output_shape)?;
         let (dims_in, dims_out) = ((shape[h], shape[w]), (output_shape[h], output_shape[w]));
@@ -572,12 +596,12 @@ impl Resize {
             let src = input.try_as_plain_ram()?.as_slice::<f32>()?;
             let mut dst = output.try_as_plain_ram_mut()?;
             let dst = dst.as_slice_mut::<f32>()?;
-            resample_two_tap(src, dst, dims_in, dims_out, &rows, &cols);
+            resample_two_tap(src, dst, dims_in, dims_out, &rows, &cols, untouched(w));
         } else {
             let src = input.try_as_plain_ram()?.as_slice::<f16>()?;
             let mut dst = output.try_as_plain_ram_mut()?;
             let dst = dst.as_slice_mut::<f16>()?;
-            resample_two_tap(src, dst, dims_in, dims_out, &rows, &cols);
+            resample_two_tap(src, dst, dims_in, dims_out, &rows, &cols, untouched(w));
         }
         Ok(Some(output))
     }
@@ -1298,6 +1322,51 @@ mod tests {
         ensure!(*scales == tensor1(&[1f32, 2.0, 1.5, 1.0]), "{decluttered}");
         let found = decluttered.into_runnable()?.run(tvec!(input.into_tvalue()))?;
         found[0].close_enough(&reference[0], Approximation::Close)
+    }
+
+    #[test]
+    fn fused_two_tap_matches_per_axis_resample() -> TractResult<()> {
+        let op = Resize {
+            coord_transformer: CoordTransformer::HalfPixel,
+            interpolator: Interpolator::Linear,
+            nearest: Nearest::Floor,
+            optional_scales_input: Some(1),
+            optional_sizes_input: None,
+        };
+        let shape = [1usize, 3, 5, 7];
+        let host: Vec<f32> =
+            (0..shape.iter().product::<usize>()).map(|i| (i as f32 * 0.43).cos()).collect();
+        for dt in [f32::datum_type(), f16::datum_type()] {
+            for (scale_h, scale_w) in [(2.0f32, 1.0f32), (1.0, 1.5), (0.5, 1.0), (2.0, 1.5)] {
+                let scales_v = [1.0f32, 1.0, scale_h, scale_w];
+                let scales = tensor1(&scales_v);
+                let input = Tensor::from_shape(&shape[..], &host)?.cast_to_dt(dt)?.into_owned();
+                let out = op.eval(
+                    &EvalContext::out_of_plan(),
+                    tvec!(input.clone().into_tvalue(), scales.clone().into_tvalue()),
+                )?;
+                let out_shape = op.compute_output_shape(input.shape(), Some(&scales), None)?;
+                let wide = input.cast_to::<f32>()?.into_owned();
+                let mut cur = wide.try_as_plain_ram()?.as_slice::<f32>()?.to_vec();
+                let mut cur_shape: Vec<usize> = shape.to_vec();
+                for (axis, &scale) in scales_v.iter().enumerate() {
+                    if cur_shape[axis] == out_shape[axis] && scale == 1.0 {
+                        continue;
+                    }
+                    let plan = op.plan_axis(scale, cur_shape[axis], out_shape[axis]);
+                    let mut dst = vec![0f32; cur.len() / cur_shape[axis] * out_shape[axis]];
+                    resample_axis(&cur, &cur_shape, axis, &plan, 0.0, &mut dst);
+                    cur = dst;
+                    cur_shape[axis] = out_shape[axis];
+                }
+                let expect = Tensor::from_shape(&cur_shape[..], &cur)?
+                    .cast_to_dt(dt)?
+                    .into_owned()
+                    .into_tvalue();
+                out[0].close_enough(&expect, Approximation::Close)?;
+            }
+        }
+        Ok(())
     }
 
     /// A fractional scale of a symbol is `floor(n * scale)`, the same truncation
