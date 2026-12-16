@@ -308,9 +308,10 @@ impl OptMaxPool {
         Ok(Some(output))
     }
 
-    /// Unpadded 2x2 stride-1 NCHW f16 pool over contiguous planes. Keys are made and folded one
-    /// input row at a time in NEON registers, with two key rows and one vertical-max row as
-    /// scratch, so no full-image key copies are allocated.
+    /// 2x2 stride-1 NCHW f16 pool over contiguous planes, unpadded or padded after both
+    /// trailing axes by one row/column. Keys are made and folded one input row at a time in
+    /// NEON registers, with two key rows and one vertical-max row as scratch, so no full-image
+    /// key copies are allocated.
     #[cfg(target_arch = "aarch64")]
     fn try_2x2_s1_f16_nchw(
         &self,
@@ -326,17 +327,19 @@ impl OptMaxPool {
             || patch.spec.strides[..] != [1, 1]
             || patch.spec.dilations[..] != [1, 1]
             || patch.pad_before[..] != [0, 0]
-            || patch.pad_after[..] != [0, 0]
+            || patch.pad_after[0] != patch.pad_after[1]
+            || patch.pad_after[0] > 1
         {
             return Ok(None);
         }
+        let pad = patch.pad_after[0];
         let (h, w) = (ish.hw_dims()[0], ish.hw_dims()[1]);
         let (oh, ow) = (patch.output_shape[0], patch.output_shape[1]);
         let (n, c) = (*ish.n().unwrap_or(&1), *ish.c());
         if h < 2
             || w < 9
-            || oh != h - 1
-            || ow != w - 1
+            || oh != h - 1 + pad
+            || ow != w - 1 + pad
             || *ish.w_stride() != 1
             || *ish.h_stride() != w
             || *ish.c_stride() != h * w
@@ -354,7 +357,7 @@ impl OptMaxPool {
         let mut output = unsafe { Tensor::uninitialized_dt(input.datum_type(), &osh.shape)? };
         let dst = unsafe { output.as_slice_mut_unchecked::<f16>() };
         unsafe {
-            maxpool_2x2_s1_f16_nchw(src.as_ptr(), dst.as_mut_ptr(), h, w, oh, ow, n * c);
+            maxpool_2x2_s1_f16_nchw(src.as_ptr(), dst.as_mut_ptr(), h, w, oh, ow, n * c, pad);
         }
         Ok(Some(output))
     }
@@ -637,14 +640,16 @@ unsafe fn max_key_pairs_f16(v: *const i16, dst: *mut f16, ow: usize) {
     }
 }
 
-/// 2x2 stride-1 valid max pool of `planes` contiguous NCHW f16 planes. Each input row is
-/// turned into order-preserving keys once, vertically maxed against the row before, then
-/// horizontally against its neighbour one lane over, so the work is a single pass over the
-/// input and output.
+/// 2x2 stride-1 max pool of `planes` contiguous NCHW f16 planes, optionally padded by one
+/// cell after each trailing axis. Each input row is turned into order-preserving keys once,
+/// vertically maxed against the row before (or against the pool minimum on the padded last
+/// row), then horizontally against its neighbour one lane over, so the work is a single pass
+/// over the input and output.
 ///
 /// # Safety
-/// `input` holds `planes * h * w` f16 values and `output` has room for `planes * (h - 1) * (w - 1)`
-/// values; both slices must not overlap.
+/// `input` holds `planes * h * w` f16 values and `output` has room for
+/// `planes * (h - 1 + pad) * (w - 1 + pad)` values with `pad` zero or one; both slices must
+/// not overlap.
 #[cfg(target_arch = "aarch64")]
 unsafe fn maxpool_2x2_s1_f16_nchw(
     input: *const f16,
@@ -654,22 +659,59 @@ unsafe fn maxpool_2x2_s1_f16_nchw(
     oh: usize,
     ow: usize,
     planes: usize,
+    pad: usize,
 ) {
     unsafe {
         let mut row_a = vec![0i16; w];
         let mut row_b = vec![0i16; w];
         let mut vrow = vec![0i16; w];
+        let init_key = f16_to_key(f16::MIN);
         for p in 0..planes {
             let src = input.add(p * h * w);
             let dst = output.add(p * oh * ow);
             f16_row_keys(src, row_a.as_mut_ptr(), w);
             for y in 0..oh {
-                f16_row_keys(src.add((y + 1) * w), row_b.as_mut_ptr(), w);
-                max_key_rows(row_a.as_ptr(), row_b.as_ptr(), vrow.as_mut_ptr(), w);
-                max_key_pairs_f16(vrow.as_ptr(), dst.add(y * ow), ow);
+                if y + 1 < h {
+                    f16_row_keys(src.add((y + 1) * w), row_b.as_mut_ptr(), w);
+                    max_key_rows(row_a.as_ptr(), row_b.as_ptr(), vrow.as_mut_ptr(), w);
+                } else {
+                    vrow.copy_from_slice(&row_a);
+                }
+                if pad == 0 {
+                    max_key_pairs_f16(vrow.as_ptr(), dst.add(y * ow), ow);
+                } else {
+                    max_key_pairs_f16_padded(vrow.as_ptr(), dst.add(y * ow), ow, init_key);
+                }
                 std::mem::swap(&mut row_a, &mut row_b);
             }
         }
+    }
+}
+
+/// Pairs of a padded f16 max-pool row: `ow - 1` adjacent-key maxima clamped to the pool's
+/// initial key, and a last cell against the padding.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn max_key_pairs_f16_padded(v: *const i16, dst: *mut f16, ow: usize, init_key: i16) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let init = vdupq_n_s16(init_key);
+        let pairs = ow - 1;
+        let mut x = 0;
+        while x + 8 <= pairs {
+            let m = vmaxq_s16(vld1q_s16(v.add(x)), vld1q_s16(v.add(x + 1)));
+            let m = vmaxq_s16(m, init);
+            vst1q_u16(dst.add(x) as *mut u16, key_to_f16_bits(m));
+            x += 8;
+        }
+        if x < pairs {
+            let at = pairs - 8;
+            let m = vmaxq_s16(vld1q_s16(v.add(at)), vld1q_s16(v.add(at + 1)));
+            let m = vmaxq_s16(m, init);
+            vst1q_u16(dst.add(at) as *mut u16, key_to_f16_bits(m));
+        }
+        let last = (*v.add(ow - 1)).max(init_key);
+        *dst.add(ow - 1) = key_to_f16(last);
     }
 }
 
@@ -897,6 +939,11 @@ mod tests {
             (tvec![5usize, 5], PaddingSpec::SameUpper, tvec![1usize, 1]),
             (tvec![2, 2], PaddingSpec::Valid, tvec![2, 2]),
             (tvec![2, 2], PaddingSpec::Valid, tvec![1, 1]),
+            (
+                tvec![2, 2],
+                PaddingSpec::ExplicitOnnxPool(tvec![0, 0], tvec![1, 1], false),
+                tvec![1, 1],
+            ),
             (tvec![5, 3], PaddingSpec::Valid, tvec![2, 3]),
             (tvec![7, 4], PaddingSpec::SameLower, tvec![1, 2]),
             (tvec![3, 5], PaddingSpec::SameUpper, tvec![3, 1]),
