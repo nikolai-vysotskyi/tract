@@ -63,7 +63,8 @@ impl EvalOp for WinogradF16Conv {
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         let input = args_1!(inputs);
-        let mut y = Tensor::zero::<f16>(&self.output_shape(input.rank()))?;
+        // SAFETY: `plan.run` writes every element of the `[co, out_h, out_w]` output.
+        let mut y = unsafe { Tensor::uninitialized::<f16>(&self.output_shape(input.rank()))? };
         self.plan.run(
             input.try_as_plain_ram()?.as_slice::<f16>()?,
             y.try_as_plain_ram_mut()?.as_slice_mut()?,
