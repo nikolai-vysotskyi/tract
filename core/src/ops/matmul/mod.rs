@@ -4,6 +4,7 @@ pub mod fused_conv_gelu;
 pub mod optimized;
 pub mod pack;
 pub mod quant;
+pub mod quant_conv;
 
 use crate::internal::*;
 

@@ -1870,6 +1870,7 @@ pub struct DynQuantScratch {
     packed: Option<EagerPackedInput>,
     quantized: Vec<i8>,
     mid: Vec<f32>,
+    mid_f16: Vec<f16>,
 }
 
 /// Where the elements of a float matrix with `k` rows and `n` columns live in a slice: element
@@ -2927,6 +2928,699 @@ fn dequantize<T: DynQuantElem>(
                 let idx = mi * layout.row_stride + (n0 + j) * layout.col_stride;
                 let v = rows.at(cols, mi, j, tmp[j * m + mi]);
                 y[idx] = T::from_f32(apply_post_scalar(v, mi, idx, post));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+.arch armv8.2-a+dotprod
+.text
+.align 4
+.global tract_sq_kernel
+.type tract_sq_kernel, %function
+tract_sq_kernel:
+    // x0 = packed activation panels (8 pixels x 4 k per kb)
+    // x1 = packed weight panels (8 output channels x 4 k per kb)
+    // x2 = i32 output row-major [channel][stride elements]
+    // x3 = k4 = k / 4
+    // x4 = output channel panels (m / 8)
+    // x5 = pixel panels (ceil(nc / 8))
+    // x6 = output row stride in bytes
+    lsl x7, x3, #5
+    lsl x11, x6, #3
+    mov x8, x2
+    mov x9, x0
+    mov x10, x5
+1:
+    mov x13, x1
+    mov x14, x8
+    mov x12, x4
+2:
+    eor v16.16b, v16.16b, v16.16b
+    eor v17.16b, v17.16b, v17.16b
+    eor v18.16b, v18.16b, v18.16b
+    eor v19.16b, v19.16b, v19.16b
+    eor v20.16b, v20.16b, v20.16b
+    eor v21.16b, v21.16b, v21.16b
+    eor v22.16b, v22.16b, v22.16b
+    eor v23.16b, v23.16b, v23.16b
+    eor v24.16b, v24.16b, v24.16b
+    eor v25.16b, v25.16b, v25.16b
+    eor v26.16b, v26.16b, v26.16b
+    eor v27.16b, v27.16b, v27.16b
+    eor v28.16b, v28.16b, v28.16b
+    eor v29.16b, v29.16b, v29.16b
+    eor v30.16b, v30.16b, v30.16b
+    eor v31.16b, v31.16b, v31.16b
+    mov x16, x9
+    mov x17, x13
+    mov x15, x3
+3:
+    ldp q0, q1, [x16], #32
+    ldp q4, q5, [x17], #32
+    sdot v16.4s, v0.16b, v4.4b[0]
+    sdot v17.4s, v1.16b, v4.4b[0]
+    sdot v18.4s, v0.16b, v4.4b[1]
+    sdot v19.4s, v1.16b, v4.4b[1]
+    sdot v20.4s, v0.16b, v4.4b[2]
+    sdot v21.4s, v1.16b, v4.4b[2]
+    sdot v22.4s, v0.16b, v4.4b[3]
+    sdot v23.4s, v1.16b, v4.4b[3]
+    sdot v24.4s, v0.16b, v5.4b[0]
+    sdot v25.4s, v1.16b, v5.4b[0]
+    sdot v26.4s, v0.16b, v5.4b[1]
+    sdot v27.4s, v1.16b, v5.4b[1]
+    sdot v28.4s, v0.16b, v5.4b[2]
+    sdot v29.4s, v1.16b, v5.4b[2]
+    sdot v30.4s, v0.16b, v5.4b[3]
+    sdot v31.4s, v1.16b, v5.4b[3]
+    subs x15, x15, #1
+    bne 3b
+    st1 {v16.4s, v17.4s}, [x14]
+    add x14, x14, x6
+    st1 {v18.4s, v19.4s}, [x14]
+    add x14, x14, x6
+    st1 {v20.4s, v21.4s}, [x14]
+    add x14, x14, x6
+    st1 {v22.4s, v23.4s}, [x14]
+    add x14, x14, x6
+    st1 {v24.4s, v25.4s}, [x14]
+    add x14, x14, x6
+    st1 {v26.4s, v27.4s}, [x14]
+    add x14, x14, x6
+    st1 {v28.4s, v29.4s}, [x14]
+    add x14, x14, x6
+    st1 {v30.4s, v31.4s}, [x14]
+    add x14, x14, x6
+    add x13, x13, x7
+    subs x12, x12, #1
+    bne 2b
+    add x9, x9, x7
+    add x8, x8, #32
+    subs x10, x10, #1
+    bne 1b
+    ret
+"#
+);
+
+/// A per-row i8 linear layer with statically quantised activations.
+///
+/// Weights are `m x k` row-major i8, `scale` and `bias` have one entry per output row. Activations
+/// are quantised per input channel with constant `inv_scale` and `zero` parameters (`q = round(x *
+/// inv_scale + zero)`, clamped to the i8 range), so no range measurement or per-column
+/// dequantisation terms are needed at run time.
+pub struct StaticQuantGemm {
+    mmm: Box<dyn MatMatMul>,
+    packing: usize,
+    weights: Box<dyn MMMInputValue>,
+    weights_as_b: Option<Box<dyn MMMInputValue>>,
+    raw_weights: Vec<i8>,
+    packed_w: Vec<i8>,
+    scale: Vec<f32>,
+    bias: Vec<f32>,
+    m: usize,
+    k: usize,
+}
+
+impl std::fmt::Debug for StaticQuantGemm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StaticQuantGemm({}x{}, {})", self.m, self.k, self.mmm.name())
+    }
+}
+
+impl StaticQuantGemm {
+    pub fn new(
+        weights: &[i8],
+        m: usize,
+        k: usize,
+        scale: Vec<f32>,
+        bias: Vec<f32>,
+    ) -> TractResult<StaticQuantGemm> {
+        ensure!(weights.len() == m * k, "weights hold {} items, expected {m}x{k}", weights.len());
+        ensure!(scale.len() == m, "{} scales for {m} rows", scale.len());
+        ensure!(bias.len() == m, "{} biases for {m} rows", bias.len());
+        let query = Query {
+            weight: WeightType::Plain(DatumType::I8),
+            activation: DatumType::I8,
+            accumulators: tvec!(DatumType::I32),
+            store: Some(DatumType::I32),
+            allow_extractor: false,
+            m: Some(m),
+            k: Some(k),
+            n: None,
+        };
+        let dispatch = MmmDispatch::native();
+        let (mmm, packing, _) =
+            dispatch.pick(&query).context("no i8 matmul kernel on this platform")?;
+        let weights_tensor = Tensor::from_shape(&[m, k], weights)?;
+        let packed_weights = mmm.packings()[packing].0.prepare_one(&weights_tensor, 1, 0)?;
+        let (fmt_a, fmt_b) = &mmm.packings()[packing];
+        let symmetric =
+            match (fmt_a.downcast_ref::<PackedI8K4>(), fmt_b.downcast_ref::<PackedI8K4>()) {
+                (Some(a), Some(b)) => a == b && mmm.mr() == mmm.nr(),
+                _ => false,
+            };
+        let weights_as_b =
+            if symmetric { Some(fmt_b.prepare_one(&weights_tensor, 1, 0)?) } else { None };
+        let k4 = k.div_ceil(4);
+        let m8 = m.div_ceil(8);
+        let panel_bytes = k4 * 32;
+        let mut packed_w = vec![0i8; m8 * panel_bytes];
+        for mi in 0..m {
+            let mp = mi / 8;
+            let lane = mi % 8;
+            let base = mp * panel_bytes;
+            for kk in 0..k {
+                packed_w[base + (kk / 4) * 32 + lane * 4 + kk % 4] = weights[mi * k + kk];
+            }
+        }
+        Ok(StaticQuantGemm {
+            mmm,
+            packing,
+            weights: packed_weights,
+            weights_as_b,
+            raw_weights: weights.to_vec(),
+            packed_w,
+            scale,
+            bias,
+            m,
+            k,
+        })
+    }
+
+    pub fn m(&self) -> usize {
+        self.m
+    }
+
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    pub fn kernel_name(&self) -> &str {
+        self.mmm.name()
+    }
+
+    fn k4_format(&self) -> Option<&PackedI8K4> {
+        let packings = &self.mmm.packings()[self.packing];
+        let fmt = if self.weights_as_b.is_some() { &packings.0 } else { &packings.1 };
+        fmt.downcast_ref::<PackedI8K4>().filter(|f| f.r == 8)
+    }
+
+    fn fast_ready(&self) -> bool {
+        self.k4_format().is_some()
+            && self.k % 4 == 0
+            && self.k > 0
+            && self.m % 8 == 0
+            && self.weights_as_b.is_some()
+    }
+
+    fn block_size(&self) -> usize {
+        let nr = self.mmm.nr();
+        block_size(self.m, nr)
+    }
+
+    fn pack_block(
+        &self,
+        scratch: &mut DynQuantScratch,
+        x: &[f16],
+        row_stride: usize,
+        first: usize,
+        nc: usize,
+        block: usize,
+        swap: bool,
+        inv: &[f32],
+        zero: &[f32],
+    ) -> TractResult<()> {
+        let k = self.k;
+        let packings = &self.mmm.packings()[self.packing];
+        let fmt = if swap { &packings.0 } else { &packings.1 };
+        let fmt = fmt.downcast_ref::<PackedI8K4>().context("static quant requires PackedI8K4")?;
+        let fits = scratch.packed.as_ref().is_some_and(|p| {
+            p.fact.k == k
+                && p.fact.format.downcast_ref::<PackedI8K4>() == Some(fmt)
+                && p.packed.len() >= block.div_ceil(fmt.r) * p.panel_bytes
+        });
+        if !fits {
+            scratch.packed = Some(empty_packed(fmt, k, block));
+        }
+        let packed = scratch.packed.as_mut().unwrap();
+        packed.mn = nc;
+        packed.fact.mn = nc.to_dim();
+        let blob = Arc::get_mut(&mut packed.packed).context("packed block still shared")?;
+        let out =
+            unsafe { std::slice::from_raw_parts_mut(blob.as_mut_ptr() as *mut i8, blob.len()) };
+        let panel_bytes = packed.panel_bytes;
+        let full = nc / 8;
+        for p in 0..full {
+            let panel = &mut out[p * panel_bytes..][..panel_bytes];
+            #[cfg(target_arch = "aarch64")]
+            static_neon::quantize_panel_8_rows(x, row_stride, first + p * 8, k, inv, zero, panel);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                for kb in 0..k / 4 {
+                    for kr in 0..4 {
+                        let kk = kb * 4 + kr;
+                        let row = kk * row_stride + first + p * 8;
+                        for lane in 0..8 {
+                            let v = x[row + lane].to_f32() * inv[kk] + zero[kk];
+                            panel[kb * 32 + lane * 4 + kr] =
+                                v.round_ties_even().clamp(-128.0, 127.0) as i8;
+                        }
+                    }
+                }
+            }
+        }
+        if nc % 8 != 0 {
+            let p = full;
+            let panel = &mut out[p * panel_bytes..][..panel_bytes];
+            panel.fill(0);
+            let cols_p = nc % 8;
+            for kb in 0..k / 4 {
+                for kr in 0..4 {
+                    let kk = kb * 4 + kr;
+                    let row = kk * row_stride + first + p * 8;
+                    for lane in 0..cols_p {
+                        let v = x[row + lane].to_f32() * inv[kk] + zero[kk];
+                        panel[kb * 32 + lane * 4 + kr] =
+                            v.round_ties_even().clamp(-128.0, 127.0) as i8;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_block(
+        &self,
+        scratch: &mut DynQuantScratch,
+        nc: usize,
+        block: usize,
+        swap: bool,
+    ) -> TractResult<()> {
+        let m = self.m;
+        scratch.tmp.resize(block * m, 0);
+        if !unsafe { scratch.space.as_deref().is_some_and(|s| self.mmm.can_use_scratch_space(s)) } {
+            scratch.space = Some(unsafe { self.mmm.allocate_scratch_space() });
+        }
+        let tile_stride = if swap { block } else { m };
+        let store_spec = unsafe { self.mmm.c_from_data_and_strides(4, 1, tile_stride as isize) };
+        let packed = scratch.packed.as_ref().context("packed block missing")?;
+        let _ = swap;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            extern "C" {
+                fn tract_sq_kernel(
+                    a: *const i8,
+                    b: *const i8,
+                    c: *mut i32,
+                    k4: usize,
+                    m_panels: usize,
+                    n_panels: usize,
+                    stride_bytes: usize,
+                );
+            }
+            tract_sq_kernel(
+                packed.packed.as_ptr() as *const i8,
+                self.packed_w.as_ptr(),
+                scratch.tmp.as_mut_ptr(),
+                self.k / 4,
+                m / 8,
+                nc.div_ceil(8),
+                block * 4,
+            );
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let tmp_bytes = unsafe {
+                std::slice::from_raw_parts_mut(scratch.tmp.as_mut_ptr() as *mut u8, block * m * 4)
+            };
+            let (shape, strides) =
+                if swap { ([m, nc], [block as isize, 1]) } else { ([nc, m], [m as isize, 1]) };
+            let mut view =
+                TensorViewMut::from_pod_bytes(DatumType::I32, tmp_bytes, &shape, &strides)?;
+            let store = unsafe { store_spec.wrap(&mut view) };
+            let packed_dyn: &dyn MMMInputValue = packed;
+            let (a, b) = match &self.weights_as_b {
+                Some(weights) if swap => (packed_dyn, &**weights),
+                _ => (&*self.weights, packed_dyn),
+            };
+            let uops = [
+                FusedSpec::AddMatMul {
+                    a: AsInputValue::Borrowed(a),
+                    b: AsInputValue::Borrowed(b),
+                    packing: self.packing,
+                },
+                FusedSpec::Store(store),
+            ];
+            let (rows, cols) = if swap { (nc, m) } else { (m, nc) };
+            unsafe {
+                self.mmm.run_with_scratch_space(
+                    rows,
+                    cols,
+                    &mut **scratch.space.as_mut().unwrap(),
+                    &uops,
+                )?
+            };
+        }
+        Ok(())
+    }
+
+    fn dequant_block(
+        &self,
+        tmp: &[i32],
+        tmp_stride: usize,
+        swap: bool,
+        nc: usize,
+        block: usize,
+        y: &mut [f16],
+        y_stride: usize,
+        n0: usize,
+    ) {
+        let m = self.m;
+        if swap {
+            #[cfg(target_arch = "aarch64")]
+            static_neon::dequant_rows_f16(
+                tmp,
+                tmp_stride,
+                &self.scale,
+                &self.bias,
+                y,
+                y_stride,
+                n0,
+                nc,
+                m,
+            );
+            #[cfg(not(target_arch = "aarch64"))]
+            for mi in 0..m {
+                let sc = self.scale[mi];
+                let bi = self.bias[mi];
+                for j in 0..nc {
+                    y[mi * y_stride + n0 + j] =
+                        f16::from_f32(tmp[mi * tmp_stride + j] as f32 * sc + bi);
+                }
+            }
+        } else {
+            for mi in 0..m {
+                let sc = self.scale[mi];
+                let bi = self.bias[mi];
+                for j in 0..nc {
+                    y[mi * y_stride + n0 + j] = f16::from_f32(tmp[j * m + mi] as f32 * sc + bi);
+                }
+            }
+        }
+        let _ = block;
+    }
+
+    fn run_scalar_fallback(
+        &self,
+        x: &[f16],
+        x_stride: usize,
+        n: usize,
+        y: &mut [f16],
+        y_stride: usize,
+        n0: usize,
+        inv: &[f32],
+        zero: &[f32],
+    ) {
+        let (m, k) = (self.m, self.k);
+        let mut qx = vec![0i8; k * n];
+        for kk in 0..k {
+            for j in 0..n {
+                let v = x[kk * x_stride + j].to_f32() * inv[kk] + zero[kk];
+                qx[kk * n + j] = v.round_ties_even().clamp(-128.0, 127.0) as i8;
+            }
+        }
+        // The packed weights are not directly readable when the kernel has no K4 format; this
+        // fallback is only reached on hosts without an i8 matmul kernel.
+        for mi in 0..m {
+            for j in 0..n {
+                let mut acc = 0i32;
+                for kk in 0..k {
+                    acc += self.raw_weights[mi * k + kk] as i32 * qx[kk * n + j] as i32;
+                }
+                y[mi * y_stride + n0 + j] =
+                    f16::from_f32(acc as f32 * self.scale[mi] + self.bias[mi]);
+            }
+        }
+    }
+
+    /// Runs one statically quantised layer: `x` is `k x n` row-major f16 (row stride `x_stride`),
+    /// `y` is `m x n` row-major f16 (row stride `y_stride`) written starting at column `n0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_static_f16(
+        &self,
+        scratch: &mut DynQuantScratch,
+        x: &[f16],
+        x_stride: usize,
+        n: usize,
+        y: &mut [f16],
+        y_stride: usize,
+        n0: usize,
+        inv: &[f32],
+        zero: &[f32],
+    ) -> TractResult<()> {
+        ensure!(inv.len() == self.k && zero.len() == self.k, "activation quant scale length");
+        if !self.fast_ready() {
+            self.run_scalar_fallback(x, x_stride, n, y, y_stride, n0, inv, zero);
+            return Ok(());
+        }
+        let swap = self.weights_as_b.is_some();
+        let block = self.block_size();
+        for n0_in in (0..n).step_by(block) {
+            let nc = block.min(n - n0_in);
+            self.pack_block(scratch, x, x_stride, n0_in, nc, block, swap, inv, zero)?;
+            self.compute_block(scratch, nc, block, swap)?;
+            let tmp_stride = if swap { block } else { self.m };
+            self.dequant_block(&scratch.tmp, tmp_stride, swap, nc, block, y, y_stride, n0 + n0_in);
+        }
+        Ok(())
+    }
+
+    /// Times pack, kernel and dequant phases of [`Self::run_static_f16`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn time_static_phases(
+        &self,
+        x: &[f16],
+        x_stride: usize,
+        n: usize,
+        y: &mut [f16],
+        y_stride: usize,
+        inv: &[f32],
+        zero: &[f32],
+        iters: usize,
+    ) -> TractResult<Vec<(String, f64)>> {
+        if !self.fast_ready() {
+            return Ok(vec![]);
+        }
+        let swap = self.weights_as_b.is_some();
+        let block = self.block_size();
+        let mut scratch = DynQuantScratch::default();
+        let (mut tp, mut tk, mut td) = (0.0f64, 0.0f64, 0.0f64);
+        for _ in 0..iters {
+            for n0_in in (0..n).step_by(block) {
+                let nc = block.min(n - n0_in);
+                let t = std::time::Instant::now();
+                self.pack_block(&mut scratch, x, x_stride, n0_in, nc, block, swap, inv, zero)?;
+                tp += t.elapsed().as_secs_f64() * 1e9;
+                let t = std::time::Instant::now();
+                self.compute_block(&mut scratch, nc, block, swap)?;
+                tk += t.elapsed().as_secs_f64() * 1e9;
+                let t = std::time::Instant::now();
+                let tmp_stride = if swap { block } else { self.m };
+                self.dequant_block(&scratch.tmp, tmp_stride, swap, nc, block, y, y_stride, n0_in);
+                td += t.elapsed().as_secs_f64() * 1e9;
+            }
+        }
+        let it = iters as f64 * 1e6;
+        Ok(vec![
+            ("pack".into(), tp / it),
+            ("kernel".into(), tk / it),
+            ("dequant".into(), td / it),
+        ])
+    }
+
+    /// Runs two statically quantised layers around a GELU, keeping the intermediate in f16 scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_static_pair_f16(
+        &self,
+        next: &StaticQuantGemm,
+        scratch1: &mut DynQuantScratch,
+        scratch2: &mut DynQuantScratch,
+        x: &[f16],
+        x_stride: usize,
+        n: usize,
+        y: &mut [f16],
+        y_stride: usize,
+        n0: usize,
+        inv_a: &[f32],
+        zero_a: &[f32],
+        inv_b: &[f32],
+        zero_b: &[f32],
+        gelu: bool,
+    ) -> TractResult<()> {
+        ensure!(inv_a.len() == self.k && zero_a.len() == self.k, "first quant scale length");
+        ensure!(inv_b.len() == next.k && zero_b.len() == next.k, "second quant scale length");
+        ensure!(self.m == next.k, "pair middle dimension mismatch");
+        if !self.fast_ready()
+            || !next.fast_ready()
+            || self.weights_as_b.is_none()
+            || next.weights_as_b.is_none()
+        {
+            let mut mid_f16 = vec![f16::from_f32(0.0); self.m * n];
+            self.run_static_f16(scratch1, x, x_stride, n, &mut mid_f16, n, 0, inv_a, zero_a)?;
+            if gelu {
+                crate::routines::gelu_approx_f16(&mut mid_f16)?;
+            }
+            return next.run_static_f16(scratch2, &mid_f16, n, n, y, y_stride, n0, inv_b, zero_b);
+        }
+        let (m1, m2) = (self.m, next.m);
+        let block = block_size(m1.max(m2), self.mmm.nr().max(next.mmm.nr()));
+        scratch1.mid_f16.resize(m1 * block, f16::from_f32(0.0));
+        for n0_in in (0..n).step_by(block) {
+            let nc = block.min(n - n0_in);
+            self.pack_block(scratch1, x, x_stride, n0_in, nc, block, true, inv_a, zero_a)?;
+            self.compute_block(scratch1, nc, block, true)?;
+            self.dequant_block(
+                &scratch1.tmp,
+                block,
+                true,
+                nc,
+                block,
+                &mut scratch1.mid_f16,
+                block,
+                0,
+            );
+            if gelu {
+                crate::routines::gelu_approx_f16(&mut scratch1.mid_f16)?;
+            }
+            let (mid_ptr, mid_len) = (scratch1.mid_f16.as_ptr() as usize, scratch1.mid_f16.len());
+            let mid = unsafe { std::slice::from_raw_parts(mid_ptr as *const f16, mid_len) };
+            next.pack_block(scratch2, mid, block, 0, nc, block, true, inv_b, zero_b)?;
+            next.compute_block(scratch2, nc, block, true)?;
+            next.dequant_block(&scratch2.tmp, block, true, nc, block, y, y_stride, n0 + n0_in);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod static_neon {
+    use std::arch::aarch64::*;
+
+    use tract_data::half::f16;
+
+    #[inline(always)]
+    unsafe fn load_8(src: &[f16; 8]) -> uint16x8_t {
+        unsafe { vld1q_u16(src.as_ptr() as *const u16) }
+    }
+
+    #[inline(always)]
+    unsafe fn widen(v: uint16x8_t) -> (float32x4_t, float32x4_t) {
+        let (lo, hi): (float32x4_t, float32x4_t);
+        unsafe {
+            std::arch::asm!(
+                "fcvtl {lo:v}.4s, {v:v}.4h",
+                "fcvtl2 {hi:v}.4s, {v:v}.8h",
+                v = in(vreg) v,
+                lo = out(vreg) lo,
+                hi = out(vreg) hi,
+                options(pure, nomem, nostack),
+            );
+        }
+        (lo, hi)
+    }
+
+    #[inline(always)]
+    unsafe fn narrow(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
+        let out: uint16x8_t;
+        unsafe {
+            std::arch::asm!(
+                "fcvtn {out:v}.4h, {lo:v}.4s",
+                "fcvtn2 {out:v}.8h, {hi:v}.4s",
+                out = out(vreg) out,
+                lo = in(vreg) lo,
+                hi = in(vreg) hi,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+
+    #[inline(always)]
+    unsafe fn quantize_row_vec(src: &[f16; 8], inv: f32, zero: f32) -> int8x8_t {
+        unsafe {
+            let (lo, hi) = widen(load_8(src));
+            let iv = (vdupq_n_f32(inv), vdupq_n_f32(inv));
+            let zv = (vdupq_n_f32(zero), vdupq_n_f32(zero));
+            super::neon::quantize_vec(lo, hi, iv, zv)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn quantize_panel_8_rows(
+        x: &[f16],
+        row_stride: usize,
+        first: usize,
+        k: usize,
+        inv: &[f32],
+        zero: &[f32],
+        panel: &mut [i8],
+    ) {
+        unsafe {
+            for kb in 0..k / 4 {
+                let row = |kr: usize| -> &[f16; 8] {
+                    x[(kb * 4 + kr) * row_stride + first..][..8].try_into().unwrap()
+                };
+                let q = int8x8x4_t(
+                    quantize_row_vec(row(0), inv[kb * 4], zero[kb * 4]),
+                    quantize_row_vec(row(1), inv[kb * 4 + 1], zero[kb * 4 + 1]),
+                    quantize_row_vec(row(2), inv[kb * 4 + 2], zero[kb * 4 + 2]),
+                    quantize_row_vec(row(3), inv[kb * 4 + 3], zero[kb * 4 + 3]),
+                );
+                vst4_s8(panel.as_mut_ptr().add(kb * 32), q);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_rows_f16(
+        tmp: &[i32],
+        tmp_stride: usize,
+        scale: &[f32],
+        bias: &[f32],
+        y: &mut [f16],
+        y_stride: usize,
+        n0: usize,
+        nc: usize,
+        m: usize,
+    ) {
+        for mi in 0..m {
+            let sc = scale[mi];
+            let bi = bias[mi];
+            let src = &tmp[mi * tmp_stride..];
+            let dst = &mut y[mi * y_stride + n0..];
+            let mut j = 0;
+            unsafe {
+                let bvec = vdupq_n_f32(bi);
+                while j + 8 <= nc {
+                    let lo = vaddq_f32(
+                        vmulq_n_f32(vcvtq_f32_s32(vld1q_s32(src.as_ptr().add(j))), sc),
+                        bvec,
+                    );
+                    let hi = vaddq_f32(
+                        vmulq_n_f32(vcvtq_f32_s32(vld1q_s32(src.as_ptr().add(j + 4))), sc),
+                        bvec,
+                    );
+                    vst1q_u16(dst.as_mut_ptr().add(j) as *mut u16, narrow(lo, hi));
+                    j += 8;
+                }
+            }
+            while j < nc {
+                dst[j] = f16::from_f32(src[j] as f32 * sc + bi);
+                j += 1;
             }
         }
     }

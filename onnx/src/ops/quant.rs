@@ -9,6 +9,7 @@ pub fn register_all_ops(reg: &mut OnnxOpRegister) {
     reg.insert("DequantizeLinear", dequantize_linear);
     reg.insert("DynamicQuantizeLinear", dynamic_quantize_linear);
     reg.insert("DynQuantLinear", dyn_quant_linear);
+    reg.insert("OptQuantConv1x1", opt_quant_conv1x1);
 }
 
 fn dyn_quant_linear(
@@ -615,5 +616,99 @@ mod tests {
             quantized.as_slice_mut().unwrap(),
         );
         assert_eq!(quantized.as_slice().unwrap(), &[0, 254]);
+    }
+}
+
+fn opt_quant_conv1x1(
+    _ctx: &ParsingContext,
+    node: &NodeProto,
+) -> TractResult<(Box<dyn InferenceOp>, Vec<String>)> {
+    let chain = match node.input.len() {
+        5 => false,
+        9 => true,
+        n => bail!("OptQuantConv1x1 expects 5 or 9 inputs, got {n}"),
+    };
+    Ok((expand(OptQuantConv1x1Expansion { chain }), vec![]))
+}
+
+/// `OptQuantConv1x1(x, wq, w_scale, bias, inv_sx[, wq2, w_scale2, bias2, inv_sx2])`:
+/// statically quantised 1x1 convolution on an NCHW f16/f32 activation. `wq` is a constant i8
+/// `[m, k]` matrix, `w_scale` and `bias` are constant `[m]` vectors, `inv_sx` is the constant
+/// `[k]` per-input-channel activation inverse scale. With the optional four extra inputs, the
+/// first result goes through GELU and a second quantised 1x1 stage.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct OptQuantConv1x1Expansion {
+    chain: bool,
+}
+
+impl Expansion for OptQuantConv1x1Expansion {
+    fn name(&self) -> StaticName {
+        "OptQuantConv1x1".into()
+    }
+
+    fn rules<'r, 'p: 'r, 's: 'r>(
+        &'s self,
+        s: &mut Solver<'r>,
+        inputs: &'p [TensorProxy],
+        outputs: &'p [TensorProxy],
+    ) -> TractResult<()> {
+        check_input_arity(inputs, if self.chain { 9 } else { 5 })?;
+        check_output_arity(outputs, 1)?;
+        s.equals(&inputs[0].datum_type, f32::datum_type())?;
+        s.equals(&outputs[0].datum_type, f32::datum_type())?;
+        s.equals(&inputs[0].rank, 4)?;
+        s.equals(&outputs[0].rank, 4)?;
+        let m_idx = if self.chain { 5 } else { 1 };
+        s.given_2(&inputs[0].shape, &inputs[m_idx].shape, move |s, x, w| {
+            let mut shape: TVec<TDim> = x.iter().cloned().collect();
+            shape[1] = w[0].clone();
+            s.equals(&outputs[0].shape, ShapeFactoid::from(shape))
+        })
+    }
+
+    fn wire(
+        &self,
+        prefix: &str,
+        target: &mut TypedModel,
+        inputs: &[OutletId],
+    ) -> TractResult<TVec<OutletId>> {
+        use tract_core::ops::matmul::quant_conv::{QuantConv1x1, QuantConvStage};
+        use tract_linalg::dyn_quant::StaticQuantGemm;
+        let konst = |ix: usize| -> TractResult<Arc<Tensor>> {
+            target
+                .outlet_fact(inputs[ix])?
+                .konst
+                .clone()
+                .with_context(|| format!("{prefix}: input {ix} must be constant"))
+        };
+        let f32_vec = |ix: usize| -> TractResult<Vec<f32>> {
+            Ok(konst(ix)?.try_as_plain_ram()?.as_slice::<f32>()?.to_vec())
+        };
+        let stage = |wq_ix: usize,
+                     sc_ix: usize,
+                     b_ix: usize,
+                     inv_ix: usize|
+         -> TractResult<(Arc<StaticQuantGemm>, Vec<f32>, Vec<f32>)> {
+            let wq = konst(wq_ix)?;
+            ensure!(wq.rank() == 2, "{prefix}: weights must be a matrix");
+            let (m, k) = (wq.shape()[0], wq.shape()[1]);
+            let weights = wq.try_as_plain_ram()?.as_slice::<i8>()?.to_vec();
+            let scale = f32_vec(sc_ix)?;
+            let bias = f32_vec(b_ix)?;
+            let inv = f32_vec(inv_ix)?;
+            ensure!(inv.len() == k, "{prefix}: inv_sx has {} entries for k={k}", inv.len());
+            let gemm = StaticQuantGemm::new(&weights, m, k, scale, bias)?;
+            Ok((Arc::new(gemm), inv, vec![0.0; k]))
+        };
+        let (first, inv_a, zero_a) = stage(1, 2, 3, 4)?;
+        let second = if self.chain {
+            let (gemm, inv_b, zero_b) = stage(5, 6, 7, 8)?;
+            ensure!(gemm.k() == first.m(), "{prefix}: second stage k mismatch");
+            Some(Arc::new(QuantConvStage { gemm, inv_b, zero_b }))
+        } else {
+            None
+        };
+        let op = QuantConv1x1 { first, second, inv_a, zero_a };
+        target.wire_node(prefix, op, &[inputs[0]])
     }
 }
