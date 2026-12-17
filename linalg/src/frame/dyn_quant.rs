@@ -2950,7 +2950,7 @@ tract_sq_kernel:
     // x5 = pixel panels (ceil(nc / 8))
     // x6 = output row stride in bytes
     lsl x7, x3, #5
-    lsl x11, x6, #3
+    and x11, x3, #1
     mov x8, x2
     mov x9, x0
     mov x10, x5
@@ -2977,8 +2977,88 @@ tract_sq_kernel:
     eor v31.16b, v31.16b, v31.16b
     mov x16, x9
     mov x17, x13
-    mov x15, x3
-3:
+    lsr x15, x3, #1
+    cbz x15, 7f
+    ldp q0, q1, [x16], #32
+    ldp q4, q5, [x17], #32
+    subs x15, x15, #1
+    beq 5f
+6:
+    ldp q2, q3, [x16], #32
+    ldp q6, q7, [x17], #32
+    sdot v16.4s, v0.16b, v4.4b[0]
+    sdot v17.4s, v1.16b, v4.4b[0]
+    sdot v18.4s, v0.16b, v4.4b[1]
+    sdot v19.4s, v1.16b, v4.4b[1]
+    sdot v20.4s, v0.16b, v4.4b[2]
+    sdot v21.4s, v1.16b, v4.4b[2]
+    sdot v22.4s, v0.16b, v4.4b[3]
+    sdot v23.4s, v1.16b, v4.4b[3]
+    sdot v24.4s, v0.16b, v5.4b[0]
+    sdot v25.4s, v1.16b, v5.4b[0]
+    sdot v26.4s, v0.16b, v5.4b[1]
+    sdot v27.4s, v1.16b, v5.4b[1]
+    sdot v28.4s, v0.16b, v5.4b[2]
+    sdot v29.4s, v1.16b, v5.4b[2]
+    sdot v30.4s, v0.16b, v5.4b[3]
+    sdot v31.4s, v1.16b, v5.4b[3]
+    ldp q0, q1, [x16], #32
+    ldp q4, q5, [x17], #32
+    sdot v16.4s, v2.16b, v6.4b[0]
+    sdot v17.4s, v3.16b, v6.4b[0]
+    sdot v18.4s, v2.16b, v6.4b[1]
+    sdot v19.4s, v3.16b, v6.4b[1]
+    sdot v20.4s, v2.16b, v6.4b[2]
+    sdot v21.4s, v3.16b, v6.4b[2]
+    sdot v22.4s, v2.16b, v6.4b[3]
+    sdot v23.4s, v3.16b, v6.4b[3]
+    sdot v24.4s, v2.16b, v7.4b[0]
+    sdot v25.4s, v3.16b, v7.4b[0]
+    sdot v26.4s, v2.16b, v7.4b[1]
+    sdot v27.4s, v3.16b, v7.4b[1]
+    sdot v28.4s, v2.16b, v7.4b[2]
+    sdot v29.4s, v3.16b, v7.4b[2]
+    sdot v30.4s, v2.16b, v7.4b[3]
+    sdot v31.4s, v3.16b, v7.4b[3]
+    subs x15, x15, #1
+    bne 6b
+5:
+    ldp q2, q3, [x16], #32
+    ldp q6, q7, [x17], #32
+    sdot v16.4s, v0.16b, v4.4b[0]
+    sdot v17.4s, v1.16b, v4.4b[0]
+    sdot v18.4s, v0.16b, v4.4b[1]
+    sdot v19.4s, v1.16b, v4.4b[1]
+    sdot v20.4s, v0.16b, v4.4b[2]
+    sdot v21.4s, v1.16b, v4.4b[2]
+    sdot v22.4s, v0.16b, v4.4b[3]
+    sdot v23.4s, v1.16b, v4.4b[3]
+    sdot v24.4s, v0.16b, v5.4b[0]
+    sdot v25.4s, v1.16b, v5.4b[0]
+    sdot v26.4s, v0.16b, v5.4b[1]
+    sdot v27.4s, v1.16b, v5.4b[1]
+    sdot v28.4s, v0.16b, v5.4b[2]
+    sdot v29.4s, v1.16b, v5.4b[2]
+    sdot v30.4s, v0.16b, v5.4b[3]
+    sdot v31.4s, v1.16b, v5.4b[3]
+    sdot v16.4s, v2.16b, v6.4b[0]
+    sdot v17.4s, v3.16b, v6.4b[0]
+    sdot v18.4s, v2.16b, v6.4b[1]
+    sdot v19.4s, v3.16b, v6.4b[1]
+    sdot v20.4s, v2.16b, v6.4b[2]
+    sdot v21.4s, v3.16b, v6.4b[2]
+    sdot v22.4s, v2.16b, v6.4b[3]
+    sdot v23.4s, v3.16b, v6.4b[3]
+    sdot v24.4s, v2.16b, v7.4b[0]
+    sdot v25.4s, v3.16b, v7.4b[0]
+    sdot v26.4s, v2.16b, v7.4b[1]
+    sdot v27.4s, v3.16b, v7.4b[1]
+    sdot v28.4s, v2.16b, v7.4b[2]
+    sdot v29.4s, v3.16b, v7.4b[2]
+    sdot v30.4s, v2.16b, v7.4b[3]
+    sdot v31.4s, v3.16b, v7.4b[3]
+    cbz x11, 8f
+7:
     ldp q0, q1, [x16], #32
     ldp q4, q5, [x17], #32
     sdot v16.4s, v0.16b, v4.4b[0]
@@ -2997,23 +3077,22 @@ tract_sq_kernel:
     sdot v29.4s, v1.16b, v5.4b[2]
     sdot v30.4s, v0.16b, v5.4b[3]
     sdot v31.4s, v1.16b, v5.4b[3]
-    subs x15, x15, #1
-    bne 3b
-    st1 {v16.4s, v17.4s}, [x14]
+8:
+    st1 {{v16.4s, v17.4s}}, [x14]
     add x14, x14, x6
-    st1 {v18.4s, v19.4s}, [x14]
+    st1 {{v18.4s, v19.4s}}, [x14]
     add x14, x14, x6
-    st1 {v20.4s, v21.4s}, [x14]
+    st1 {{v20.4s, v21.4s}}, [x14]
     add x14, x14, x6
-    st1 {v22.4s, v23.4s}, [x14]
+    st1 {{v22.4s, v23.4s}}, [x14]
     add x14, x14, x6
-    st1 {v24.4s, v25.4s}, [x14]
+    st1 {{v24.4s, v25.4s}}, [x14]
     add x14, x14, x6
-    st1 {v26.4s, v27.4s}, [x14]
+    st1 {{v26.4s, v27.4s}}, [x14]
     add x14, x14, x6
-    st1 {v28.4s, v29.4s}, [x14]
+    st1 {{v28.4s, v29.4s}}, [x14]
     add x14, x14, x6
-    st1 {v30.4s, v31.4s}, [x14]
+    st1 {{v30.4s, v31.4s}}, [x14]
     add x14, x14, x6
     add x13, x13, x7
     subs x12, x12, #1
@@ -3231,7 +3310,7 @@ impl StaticQuantGemm {
         let _ = swap;
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            extern "C" {
+            unsafe extern "C" {
                 fn tract_sq_kernel(
                     a: *const i8,
                     b: *const i8,
@@ -3434,12 +3513,8 @@ impl StaticQuantGemm {
                 td += t.elapsed().as_secs_f64() * 1e9;
             }
         }
-        let it = iters as f64 * 1e6;
-        Ok(vec![
-            ("pack".into(), tp / it),
-            ("kernel".into(), tk / it),
-            ("dequant".into(), td / it),
-        ])
+        let it = iters as f64;
+        Ok(vec![("pack".into(), tp / it), ("kernel".into(), tk / it), ("dequant".into(), td / it)])
     }
 
     /// Runs two statically quantised layers around a GELU, keeping the intermediate in f16 scratch.
