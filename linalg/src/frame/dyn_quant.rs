@@ -202,7 +202,7 @@ pub trait DynQuantElem: Copy {
         cols: Cols,
         post: &PostOp<'_, Self>,
     ) {
-        let mut tmp = [0f32; MAX_BLOCK];
+        let mut tmp = [0f32; SCALAR_CHUNK];
         let tmp = &mut tmp[..dst.len()];
         dequantize_f32(tmp, src, row, cols);
         if post.is_none() {
@@ -223,15 +223,17 @@ pub trait DynQuantElem: Copy {
         col: ColTerms,
         post: &PostOp<'_, Self>,
     ) {
-        let mut tmp = [0f32; MAX_BLOCK];
-        for (off, (src, dst)) in src.chunks(MAX_BLOCK).zip(dst.chunks_mut(MAX_BLOCK)).enumerate() {
+        let mut tmp = [0f32; SCALAR_CHUNK];
+        for (off, (src, dst)) in
+            src.chunks(SCALAR_CHUNK).zip(dst.chunks_mut(SCALAR_CHUNK)).enumerate()
+        {
             let tmp = &mut tmp[..dst.len()];
-            dequantize_f32_col(tmp, src, rows, from + off * MAX_BLOCK, col);
+            dequantize_f32_col(tmp, src, rows, from + off * SCALAR_CHUNK, col);
             if post.is_none() {
                 Self::from_f32_slice(tmp, dst);
             } else {
                 for (i, (d, &v)) in dst.iter_mut().zip(tmp.iter()).enumerate() {
-                    let mi = from + off * MAX_BLOCK + i;
+                    let mi = from + off * SCALAR_CHUNK + i;
                     *d = Self::from_f32(apply_post_scalar(v, mi, mi, post));
                 }
             }
@@ -1579,6 +1581,127 @@ mod neon_f16 {
         }
     }
 
+    #[target_feature(enable = "fp16")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dequantize_row_hs_native(
+        src: &[i32],
+        sx: &[f32],
+        c1: &[f32],
+        c2: &[f32],
+        dst: &mut [f16],
+        row: super::RowParams,
+        n: usize,
+    ) -> usize {
+        let three = vdup_n_u16(f16::from_f32(3.0).to_bits());
+        let six = vdup_n_u16(f16::from_f32(6.0).to_bits());
+        let inv6 = vdup_n_u16(f16::from_f32(1.0 / 6.0).to_bits());
+        let zero = vdup_n_u16(0);
+        let mut j = 0;
+        unsafe {
+            while j + 8 <= n {
+                let (lo, hi) = dequant_8_at(src, sx, c1, c2, j, row);
+                let x = narrow(lo, hi);
+                let r: uint16x8_t;
+                asm!(
+                    "fadd {r:v}.8h, {x:v}.8h, {three:v}.8h",
+                    "fmin {r:v}.8h, {r:v}.8h, {six:v}.8h",
+                    "fmax {r:v}.8h, {r:v}.8h, {zero:v}.8h",
+                    "fmul {r:v}.8h, {r:v}.8h, {inv6:v}.8h",
+                    "fmul {r:v}.8h, {r:v}.8h, {x:v}.8h",
+                    x = in(vreg) x,
+                    r = out(vreg) r,
+                    three = in(vreg) three,
+                    six = in(vreg) six,
+                    inv6 = in(vreg) inv6,
+                    zero = in(vreg) zero,
+                    options(pure, nomem, nostack),
+                );
+                vst1q_u16(dst.as_mut_ptr().add(j) as *mut u16, r);
+                j += 8;
+            }
+        }
+        j
+    }
+
+    #[target_feature(enable = "fp16")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dequantize_row_add_native(
+        src: &[i32],
+        sx: &[f32],
+        c1: &[f32],
+        c2: &[f32],
+        dst: &mut [f16],
+        other: &[f16],
+        row: super::RowParams,
+        n: usize,
+    ) -> usize {
+        let mut j = 0;
+        unsafe {
+            while j + 8 <= n {
+                let (lo, hi) = dequant_8_at(src, sx, c1, c2, j, row);
+                let x = narrow(lo, hi);
+                let o = vld1q_u16(other.as_ptr().add(j) as *const u16);
+                let r: uint16x8_t;
+                asm!(
+                    "fadd {r:v}.8h, {x:v}.8h, {o:v}.8h",
+                    x = in(vreg) x,
+                    o = in(vreg) o,
+                    r = out(vreg) r,
+                    options(pure, nomem, nostack),
+                );
+                vst1q_u16(dst.as_mut_ptr().add(j) as *mut u16, r);
+                j += 8;
+            }
+        }
+        j
+    }
+
+    #[target_feature(enable = "fp16")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dequantize_row_hs_add_native(
+        src: &[i32],
+        sx: &[f32],
+        c1: &[f32],
+        c2: &[f32],
+        dst: &mut [f16],
+        other: &[f16],
+        row: super::RowParams,
+        n: usize,
+    ) -> usize {
+        let three = vdup_n_u16(f16::from_f32(3.0).to_bits());
+        let six = vdup_n_u16(f16::from_f32(6.0).to_bits());
+        let inv6 = vdup_n_u16(f16::from_f32(1.0 / 6.0).to_bits());
+        let zero = vdup_n_u16(0);
+        let mut j = 0;
+        unsafe {
+            while j + 8 <= n {
+                let (lo, hi) = dequant_8_at(src, sx, c1, c2, j, row);
+                let x = narrow(lo, hi);
+                let o = vld1q_u16(other.as_ptr().add(j) as *const u16);
+                let r: uint16x8_t;
+                asm!(
+                    "fadd {r:v}.8h, {x:v}.8h, {three:v}.8h",
+                    "fmin {r:v}.8h, {r:v}.8h, {six:v}.8h",
+                    "fmax {r:v}.8h, {r:v}.8h, {zero:v}.8h",
+                    "fmul {r:v}.8h, {r:v}.8h, {inv6:v}.8h",
+                    "fmul {r:v}.8h, {r:v}.8h, {x:v}.8h",
+                    "fadd {r:v}.8h, {r:v}.8h, {o:v}.8h",
+                    x = in(vreg) x,
+                    o = in(vreg) o,
+                    r = out(vreg) r,
+                    three = in(vreg) three,
+                    six = in(vreg) six,
+                    inv6 = in(vreg) inv6,
+                    zero = in(vreg) zero,
+                    options(pure, nomem, nostack),
+                );
+                vst1q_u16(dst.as_mut_ptr().add(j) as *mut u16, r);
+                j += 8;
+            }
+        }
+        j
+    }
+
     fn has_fp16() -> bool {
         std::arch::is_aarch64_feature_detected!("fp16")
     }
@@ -1698,7 +1821,17 @@ mod neon_f16 {
         let native_combo = hs_add && native;
         let mut j = 0;
         unsafe {
-            if plain || native_hs || native_add || native_combo {
+            if native_hs {
+                j = dequantize_row_hs_native(src, sx, c1, c2, dst, row, n);
+            } else if native_add {
+                j = dequantize_row_add_native(
+                    src, sx, c1, c2, dst, post.other.unwrap(), row, n,
+                );
+            } else if native_combo {
+                j = dequantize_row_hs_add_native(
+                    src, sx, c1, c2, dst, post.other.unwrap(), row, n,
+                );
+            } else if plain {
                 while j + 8 <= n {
                     let (lo, hi) = dequant_8_at(src, sx, c1, c2, j, row);
                     vst1q_u16(dst.as_mut_ptr().add(j) as *mut u16, narrow(lo, hi));
@@ -1752,13 +1885,26 @@ mod neon_f16 {
             let v = if scalar_post { super::apply_post_scalar(v, 0, j, post) } else { v };
             dst[j] = f16::from_f32(v);
         }
-        if native_hs {
-            unsafe { hardswish_f16_slice(dst) };
+        if native_hs || native_combo {
+            // Scalar tail keeps the f16 arithmetic of the former in-place slice pass.
+            let three = f16::from_f32(3.0);
+            let six = f16::from_f32(6.0);
+            let inv6 = f16::from_f32(1.0 / 6.0);
+            for v in &mut dst[j..n] {
+                let relu6 = ((*v + three).min(six)).max(f16::ZERO);
+                *v *= relu6 * inv6;
+            }
+            if native_combo {
+                let other = post.other.unwrap();
+                for (d, &o) in dst[j..n].iter_mut().zip(&other[j..n]) {
+                    *d = *d + o;
+                }
+            }
         } else if native_add {
-            unsafe { add_f16_slice(dst, &post.other.unwrap()[..n]) };
-        } else if native_combo {
-            unsafe { hardswish_f16_slice(dst) };
-            unsafe { add_f16_slice(dst, &post.other.unwrap()[..n]) };
+            let other = post.other.unwrap();
+            for (d, &o) in dst[j..n].iter_mut().zip(&other[j..n]) {
+                *d = *d + o;
+            }
         }
     }
 
@@ -1834,7 +1980,8 @@ mod neon_f16 {
 }
 
 const TMP_BYTES: usize = 256 << 10;
-const MAX_BLOCK: usize = 256;
+const MAX_BLOCK: usize = 4096;
+const SCALAR_CHUNK: usize = 256;
 
 fn block_size(m: usize, nr: usize) -> usize {
     ((TMP_BYTES / (4 * m.max(1))).clamp(nr, MAX_BLOCK) / nr * nr).max(nr)
@@ -2343,7 +2490,9 @@ impl DynQuantGemm {
         let nr1 = if swap1 { self.mmm.mr() } else { self.mmm.nr() };
         let nr2 = if swap2 { next.mmm.mr() } else { next.mmm.nr() };
         ensure!(nr1 == nr2, "chained gemms use different block sizes");
-        let block = block_size(m1, nr1).max(block_size(m2, nr1));
+        // Share one block width between both layers; size it for the larger output tile so
+        // both i32 scratch tiles stay inside TMP_BYTES.
+        let block = block_size(m1.max(m2), nr1);
         let mid_layout = MatrixLayout { row_stride: block, col_stride: 1 };
         let post1 = PostOp::<T> { act: mid_act, ..Default::default() };
         let mid_len = block * m1;
